@@ -60,6 +60,14 @@ COMPONENTS INCLUDED IN THE APK
 - Kotlin standard library and kotlinx.coroutines: Apache-2.0. Copyright JetBrains
   s.r.o. and contributors.
 - Jackson (used by youtubedl-android): Apache-2.0.
+- Parts of the torrent code are adapted from Dlora (https://github.com/Amitk2108/dlora):
+  GPL-3.0. Copyright (C) 2026 Amit Kumar and the Dlora contributors. See
+  android/DLORA-NOTICE.md in the source for what was adapted. Modified for
+  HTorrent by Skonester, 2026-12-24.
+- Torrent search: a Kotlin/JVM adaptation of TorrentSearch-Kotlin, MIT. Copyright (c)
+  2020 Andrew Carlson (TorrentSearch-Kotlin-LICENSE.txt).
+- jsoup (torrent search): MIT. Copyright (c) Jonathan Hedley (jsoup-LICENSE.txt).
 
 Full license texts: GPL-3.0.txt, Apache-2.0.txt, PSF-2.0-Python.txt,
-MIT-Nexonic.txt (all in this folder of the app).
+MIT-Nexonic.txt, TorrentSearch-Kotlin-LICENSE.txt, jsoup-LICENSE.txt (all in this
+folder of the app).

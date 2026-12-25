@@ -12,3 +12,7 @@
 -dontwarn com.fasterxml.jackson.**
 -dontwarn org.apache.commons.**
 -dontwarn java.beans.**
+
+# jsoup (torrent search) refers to optional libraries it only uses when they are present.
+-dontwarn com.google.re2j.**
+-dontwarn org.jspecify.annotations.**

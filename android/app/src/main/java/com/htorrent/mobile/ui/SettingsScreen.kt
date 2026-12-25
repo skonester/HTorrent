@@ -51,7 +51,7 @@ import com.htorrent.mobile.data.Downloads
 import com.htorrent.mobile.service.Scheduler
 
 @Composable
-fun SettingsScreen(browser: Browser, message: (String) -> Unit) {
+fun SettingsScreen(browser: Browser, onFeeds: () -> Unit = {}, message: (String) -> Unit) {
     val s = Downloads.settings
     val context = LocalContext.current
     var connections by remember { mutableFloatStateOf(s.connections.toFloat()) }
@@ -121,6 +121,8 @@ fun SettingsScreen(browser: Browser, message: (String) -> Unit) {
                     s.saveTree = null; s.saveTreeName = ""; treeName = ""
                 }) { Text(tr("Use Downloads")) }
             }
+
+            TorrentSettings(onFeeds, message)
 
             Section("Notifications")
             Toggle("When a download finishes", "A notification you can tap to open the file.", notifyDone) { notifyDone = it; s.notifyFinished = it }
@@ -240,19 +242,19 @@ private fun openLink(context: android.content.Context, url: String) {
 }
 
 @Composable
-private fun Section(title: String) {
+internal fun Section(title: String) {
     Spacer(Modifier.height(20.dp))
     Text(tr(title), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
     HorizontalDivider(Modifier.padding(top = 6.dp, bottom = 10.dp))
 }
 
 @Composable
-private fun Hint(text: String) {
+internal fun Hint(text: String) {
     Text(tr(text), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @Composable
-private fun Toggle(title: String, subtitle: String, value: Boolean, onChange: (Boolean) -> Unit) {
+internal fun Toggle(title: String, subtitle: String, value: Boolean, onChange: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().clickable { onChange(!value) }.padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(tr(title), style = MaterialTheme.typography.bodyLarge)

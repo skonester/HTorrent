@@ -108,14 +108,14 @@ fun main(args: Array<String>) {
             } }
             onDispose { }
         }
-        val search = remember { SearchController(onDownload = engine::addMagnet) }
+        val search = remember { SearchController(onDownload = engine::addLink) }
         androidx.compose.runtime.DisposableEffect(search) { onDispose { search.close() } }
         val appIcon = remember { appIconImage?.let { BitmapPainter(it.toComposeImageBitmap()) } }
         var searchOpen by remember { mutableStateOf(false) }
         var searchRaise by remember { mutableStateOf(0) }
         Window(
             onCloseRequest = ::exitApplication,
-            title = "HTorrent v1.0.3",
+            title = "HTorrent v2.0.0",
             icon = appIcon,
             state = rememberWindowState(width = 1180.dp, height = 700.dp)
         ) {
@@ -134,15 +134,21 @@ fun main(args: Array<String>) {
                         pickFiles("Select Torrent Files").forEach(engine::addTorrentFile)
                     },
                     onAddMagnet = {
-                        val link = JOptionPanePrompt("Enter Magnet Link")
-                        if (!link.isNullOrBlank()) engine.addMagnet(link)
+                        val link = JOptionPanePrompt("Enter a magnet link, or the web address of a .torrent file")
+                        if (!link.isNullOrBlank()) engine.addLink(link)
                     },
                     onStart = engine::start,
                     onInspect = engine::inspect,
                     onSelectFile = engine::selectFile,
                     onStream = engine::streamFile,
                     onRecheck = engine::recheck,
-                    onSettings = { showSettingsDialog(engine.settings, engine::updateSettings) },
+                    onSettings = { showSettingsDialog(engine.settings, engine.listStatus, engine::updateSettings) },
+                    onCopyMagnet = engine::copyMagnet,
+                    onReannounce = engine::reannounce,
+                    onAddTrackers = { id ->
+                        val text = javax.swing.JOptionPane.showInputDialog(null, "Tracker addresses (separated by spaces or new lines)", "Add Trackers", javax.swing.JOptionPane.PLAIN_MESSAGE)
+                        if (!text.isNullOrBlank()) engine.addTrackers(id, text) { n -> javax.swing.JOptionPane.showMessageDialog(null, if (n == 0) "No new trackers (they may already be listed, or not start with http, https or udp)." else "Added $n trackers.", "Add Trackers", javax.swing.JOptionPane.INFORMATION_MESSAGE) }
+                    },
                     onPause = engine::pause,
                     onStop = engine::stop,
                     onRemove = { id ->
@@ -215,7 +221,10 @@ private fun AttractorWindow(
     onPauseAll: () -> Unit = {},
     onStopAll: () -> Unit = {},
     onOpenFolder: (String) -> Unit = {},
-    onSearch: () -> Unit = {}
+    onSearch: () -> Unit = {},
+    onCopyMagnet: (String) -> Unit = {},
+    onReannounce: (String) -> Unit = {},
+    onAddTrackers: (String) -> Unit = {}
 ) {
     var selectedId by remember { mutableStateOf<String?>(null) }
     var activeTab by remember { mutableStateOf("Overview") }
@@ -266,11 +275,14 @@ private fun AttractorWindow(
             onRemove = onRemove,
             onRecheck = onRecheck,
             onOpenFolder = onOpenFolder,
+            onCopyMagnet = onCopyMagnet,
+            onReannounce = onReannounce,
+            onAddTrackers = onAddTrackers,
             modifier = Modifier.padding(horizontal = 12.dp).weight(1f)
         )
 
         TorrentDetails(selected, detail?.takeIf { it.id == selectedId }, activeTab, { activeTab = it },
-            onSelectFile, onStream, onRecheck, onOpenFolder)
+            onSelectFile, onStream, onRecheck, onOpenFolder, onCopyMagnet, onReannounce, onAddTrackers)
 
         StatusBar(statusText)
     }
@@ -403,6 +415,9 @@ private fun TablePanel(
     onRemove: (String) -> Unit = {},
     onRecheck: (String) -> Unit = {},
     onOpenFolder: (String) -> Unit = {},
+    onCopyMagnet: (String) -> Unit = {},
+    onReannounce: (String) -> Unit = {},
+    onAddTrackers: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val columnWidths = listOf(350.dp, 100.dp, 120.dp, 120.dp, 120.dp, 80.dp)
@@ -458,6 +473,9 @@ private fun TablePanel(
                         ContextMenuItem("Recheck Files") { onSelect(row.id); onRecheck(row.id) },
                         ContextMenuItem("Files") { onSelect(row.id); onFiles(row.id) },
                         ContextMenuItem("Open Download Folder") { onSelect(row.id); onOpenFolder(row.id) },
+                        ContextMenuItem("Copy Magnet Link") { onSelect(row.id); onCopyMagnet(row.id) },
+                        ContextMenuItem("Add Trackers...") { onSelect(row.id); onAddTrackers(row.id) },
+                        ContextMenuItem("Ask Trackers for More Peers") { onSelect(row.id); onReannounce(row.id) },
                         ContextMenuItem("Remove Torrent") { onSelect(row.id); onRemove(row.id) }
                     )
                 }) {
@@ -514,7 +532,8 @@ private fun TablePanel(
 private fun TorrentDetails(
     row: TorrentRow?, detail: TorrentDetail?, activeTab: String, onTab: (String) -> Unit,
     onSelectFile: (String, Int, Boolean) -> Unit, onStream: (String, Int) -> Unit,
-    onRecheck: (String) -> Unit, onOpenFolder: (String) -> Unit
+    onRecheck: (String) -> Unit, onOpenFolder: (String) -> Unit,
+    onCopyMagnet: (String) -> Unit, onReannounce: (String) -> Unit, onAddTrackers: (String) -> Unit
 ) {
     val tabs = listOf("Overview", "Files", "Trackers", "Peers")
     Column(
@@ -545,9 +564,25 @@ private fun TorrentDetails(
                                 }
                             }
                         }
-                    "Trackers" -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                        if (detail?.trackers.isNullOrEmpty()) Text("No trackers listed for this torrent", fontSize = 12.sp)
-                        else detail?.trackers.orEmpty().forEach { Text(it, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    "Trackers" -> Column(Modifier.fillMaxSize()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            ToolButton("Add Trackers...", onClick = { onAddTrackers(row.id) })
+                            ToolButton("Ask for More Peers Now", onClick = { onReannounce(row.id) })
+                            if (detail?.isPrivate == true) Text("Private torrent: only its own trackers, no DHT", fontSize = 12.sp, color = HeaderText,
+                                modifier = Modifier.padding(start = 8.dp))
+                        }
+                        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                            if (detail?.trackers.isNullOrEmpty()) Text("No trackers listed for this torrent", fontSize = 12.sp)
+                            else detail?.trackers.orEmpty().forEach { tracker ->
+                                Row(Modifier.fillMaxWidth().height(20.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(tracker.url + if (tracker.extra) "  (added)" else "", modifier = Modifier.weight(1f), fontSize = 12.sp,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis, color = if (tracker.extra) HeaderText else TextDark)
+                                    Text(tracker.status.ifEmpty { "Not asked yet" }, modifier = Modifier.width(320.dp).padding(start = 8.dp), fontSize = 12.sp,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                        color = when { tracker.status.startsWith("Working") -> ActiveGreen; tracker.status.isEmpty() -> StoppedGray; else -> ErrorRed })
+                                }
+                            }
+                        }
                     }
                     "Peers" -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                         if (detail?.peers.isNullOrEmpty()) Text("No peers connected", fontSize = 12.sp)
@@ -556,17 +591,25 @@ private fun TorrentDetails(
                     else -> Column {
                         Text("${row.status}  •  ${String.format(Locale.US, "%.2f", row.progress)}%  •  ${row.peers} peers", fontSize = 12.sp)
                         Text("Down ${formatBytes(row.downSpeed)}/s  •  Up ${formatBytes(row.upSpeed)}/s", fontSize = 12.sp)
-                        Text("Transferred: ${formatBytes(row.downloaded)} down, ${formatBytes(row.uploaded)} up", fontSize = 12.sp)
+                        Text("Transferred: ${formatBytes(row.downloaded)} down, ${formatBytes(row.uploaded)} up  •  Ratio ${String.format(Locale.US, "%.2f", row.ratio)}" +
+                            if (row.seededSeconds > 0) "  •  Seeded ${formatDuration(row.seededSeconds)}" else "", fontSize = 12.sp)
                         Text("Folder: ${row.output}", fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Row {
                             ToolButton("Open Folder", onClick = { onOpenFolder(row.id) })
                             ToolButton("Recheck Files", onClick = { onRecheck(row.id) }, enabled = detail?.metadataReady == true)
+                            ToolButton("Copy Magnet Link", onClick = { onCopyMagnet(row.id) })
                         }
                     }
                 }
             }
         }
     }
+}
+
+internal fun formatDuration(seconds: Long): String = when {
+    seconds < 3600 -> "${seconds / 60} min"
+    seconds < 86400 -> "${seconds / 3600} h ${seconds % 3600 / 60} min"
+    else -> "${seconds / 86400} d ${seconds % 86400 / 3600} h"
 }
 
 private fun confirmRemoval(message: String): Boolean = javax.swing.JOptionPane.showConfirmDialog(

@@ -1,5 +1,7 @@
 // Kotlin/JVM adaptation of TorrentSearch-Kotlin's search API (TorrentSearch, TorrentProvider, models).
 // Copyright (c) 2020 Andrew Carlson. Licensed under MIT.
+// merge() is adapted from Dlora (https://github.com/Amitk2108/dlora). Copyright (C) 2026 Amit Kumar and the Dlora contributors.
+// Modified for HTorrent by Skonester on 2026-12-24. Licensed under GPL-3.0; see android/DLORA-NOTICE.md.
 package com.htorrent.search
 
 import java.io.IOException
@@ -36,8 +38,16 @@ data class TorrentDescription(
     val imdbId: String? = null,
     val infoUrl: String? = null,
     val hash: String?,
+    /** A .torrent address, for sources that give one instead of a magnet link (the Internet Archive, some Torznab indexers). */
+    val torrentUrl: String? = null,
+    /** When the source published it (milliseconds), when it says. */
+    val date: Long? = null,
+    /** Internet Archive: how many times the item was downloaded (it has no seed count; the archive seeds itself). */
+    val downloads: Long? = null,
 ) {
-    val isResolved: Boolean get() = !magnetUrl.isNullOrBlank()
+    val isResolved: Boolean get() = !magnetUrl.isNullOrBlank() || !torrentUrl.isNullOrBlank()
+    /** What to add: the magnet link, or else the .torrent address. */
+    val link: String? get() = magnetUrl?.takeIf { it.isNotBlank() } ?: torrentUrl?.takeIf { it.isNotBlank() }
 }
 
 sealed class ProviderResult {
@@ -80,7 +90,7 @@ class SearchHttp(private val userAgent: String = USER_AGENT) {
 
     fun get(url: String): String {
         val request = HttpRequest.newBuilder(URI(url)).timeout(Duration.ofSeconds(20))
-            .header("User-Agent", userAgent).header("Accept", "application/json, text/html;q=0.9, */*;q=0.8").GET().build()
+            .header("User-Agent", userAgent).header("Accept", "application/json, application/xml, text/html;q=0.9, */*;q=0.8").GET().build()
         val response = client.send(request, HttpResponse.BodyHandlers.ofInputStream())
         response.body().use { input ->
             if (response.statusCode() !in 200..299) throw HttpStatusException(response.statusCode(), url)
@@ -122,18 +132,39 @@ class TorrentSearch(
 
     /** Blocking; returns [torrent] with its magnet link filled in when the provider can find one. */
     fun resolve(torrent: TorrentDescription): TorrentDescription =
-        if (torrent.isResolved) torrent else providers.firstOrNull { it.name == torrent.provider }?.resolve(torrent) ?: torrent
+        if (torrent.isResolved) torrent else providers.firstOrNull { it.name == torrent.provider.substringBefore(", ") }?.resolve(torrent) ?: torrent
 
     override fun close() { pool.shutdownNow() }
+
+    companion object {
+        /**
+         * The same torrent found by several sources shows once: the copy with the most seeds, naming every source.
+         * Order is kept (first appearance). From the Android app (which took it from Dlora's search).
+         */
+        fun merge(hits: List<TorrentDescription>): List<TorrentDescription> {
+            val byKey = LinkedHashMap<String, TorrentDescription>()
+            for (h in hits) {
+                val key = h.hash?.uppercase()?.takeIf { it.length == 40 } ?: h.link ?: h.infoUrl ?: (h.provider + h.title)
+                val old = byKey[key]
+                byKey[key] = if (old == null) h else {
+                    val best = if (h.seeds > old.seeds) h else old
+                    best.copy(provider = (old.provider.split(", ") + h.provider).distinct().joinToString(", "))
+                }
+            }
+            return byKey.values.toList()
+        }
+    }
 }
 
-fun defaultProviders(http: SearchHttp): List<TorrentProvider> = listOf(
+/** PirateBay, YTS, EZTV, Nyaa and 1337x, then the Internet Archive, then the user's Torznab indexers (Jackett, Prowlarr...). */
+fun defaultProviders(http: SearchHttp, torznab: List<TorznabSource> = emptyList()): List<TorrentProvider> = listOf(
     PirateBayProvider(http),
     YtsProvider(http),
     EztvProvider(http),
     NyaaProvider(http),
     X1337Provider(http),
-)
+    ArchiveProvider(http),
+) + torznab.map { TorznabProvider(http, it) }
 
 // Upstream's tracker list is mostly offline now; these are the commonly working public trackers.
 internal val trackers = listOf(

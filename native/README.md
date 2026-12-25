@@ -13,6 +13,11 @@ copyright files and libtorrent's additional embedded source-header notices. Keep
 The JSON interface exposes separate metadata preview and payload tasks, validated v1/v2/hybrid paths, per-file
 priorities, pause/resume, persisted native state, peer/seed/rate/ETA statistics, upload/download limits, trackers,
 DHT settings, seeding ratio/time limits, torrent creation, recheck and final per-file SHA-256 results.
+The `settings` action changes only the keys it is given (dht, download_limit, upload_limit, port_forwarding,
+encryption, listen), so a host can re-listen on new addresses after a network change without restarting the session.
+The `ip_filter` action replaces the session's IP blocklist with `ranges`, a list of `[first, last]` address pairs
+(IPv4 or IPv6, up to 1,000,000), and answers `{"blocked": n}`. Pairs that do not parse are skipped. Unless local peers
+are allowed, private and local ranges stay blocked too; an empty list leaves only those.
 A preview cannot be resumed as a payload task. Completion requires a native piece recheck and real selected-file
 hashes, never merely a downloaded .torrent descriptor. Removing a task retains payload files.
 

@@ -10,12 +10,21 @@ import java.util.concurrent.atomic.AtomicLong
 
 enum class TorrentStatus { INITIALIZING, METADATA, DOWNLOADING, SEEDING, FINISHED, PAUSED, STOPPED, ERROR }
 data class TorrentSnapshot(val id: String, val name: String, val progress: Double, val downloaded: Long,
-                           val uploaded: Long, val peers: Int, val status: TorrentStatus, val error: String?, val output: String)
+                           val uploaded: Long, val peers: Int, val status: TorrentStatus, val error: String?, val output: String,
+                           val ratio: Double = 0.0, val seededSeconds: Long = 0)
 
 class Session(val stateDirectory: Path, listenPort: Int = 0, private val enableDiscovery: Boolean = true) : AutoCloseable {
-    val peerId = "-HT1000-".toByteArray() + randomBytes(12)
-    private val listener = ServerSocket(listenPort)
+    val peerId = "-HT2000-".toByteArray() + randomBytes(12)
+    // A fixed port keeps router forwarding working between launches; another program holding it means a random one.
+    private val listener = if (listenPort == 0) ServerSocket(0) else runCatching { ServerSocket(listenPort) }.getOrElse { ServerSocket(0) }
     val port = listener.localPort
+    /** Trackers added to public torrents (the well-known public ones and the user's list); empty when that setting is off. */
+    @Volatile var extraTrackers: List<String> = emptyList()
+    /** Finished torrents stop seeding at this upload ratio (0 = no limit) or after this many minutes of seeding (0 = no limit). */
+    @Volatile var seedRatio: Double = 0.0
+    @Volatile var seedMinutes: Int = 0
+    /** Peers in these ranges are never connected or accepted. */
+    @Volatile var blocklist: IpBlocklist = IpBlocklist.EMPTY
     val dht = if (enableDiscovery) Dht(stateDirectory) else null
     internal val transfers = daemonPool("htorrent-peer", 64)
     internal val discovery = daemonPool("htorrent-discovery", 8)
@@ -36,7 +45,7 @@ class Session(val stateDirectory: Path, listenPort: Int = 0, private val enableD
         acceptor.execute {
             while (!closed) try {
                 val socket = listener.accept()
-                if (handshakes.size >= 16) { socket.close(); continue }
+                if (handshakes.size >= 16 || blocklist.blocks(socket.inetAddress)) { socket.close(); continue }
                 handshakes += socket
                 discovery.execute handshakeTask@ {
                     try {
@@ -67,7 +76,8 @@ class Session(val stateDirectory: Path, listenPort: Int = 0, private val enableD
     private fun add(hash: ByteArray, name: String, tiers: List<List<String>>, output: Path, magnet: String?, meta: Metainfo?, files: Set<Int>?, start: Boolean): ManagedTorrent {
         check(!closed) { "Session closed" }
         val torrent = ManagedTorrent(this, hash, name, tiers, output.toAbsolutePath().normalize(), magnet, meta, files)
-        torrents.putIfAbsent(hash.hex(), torrent)?.let { return it }
+        // The same torrent again: its trackers join the one already in the list.
+        torrents.putIfAbsent(hash.hex(), torrent)?.let { existing -> existing.addTrackers(tiers.flatten()); if (start) existing.start(); return existing }
         if (meta != null) atomicWrite(stateDirectory.resolve("${hash.hex()}.torrent"), meta.torrentBytes())
         if (start) torrent.start()
         save()
@@ -83,7 +93,9 @@ class Session(val stateDirectory: Path, listenPort: Int = 0, private val enableD
         atomicWrite(stateDirectory.resolve("session.bencode"), Bencode.encode(torrents.values.map {
             mapOf("hash" to it.hash, "name" to it.name, "output" to it.output.toString(), "magnet" to (it.magnet ?: ""),
                 "running" to if (it.running) 1 else 0, "status" to it.status.name,
-                "files" to (it.onlyFiles?.sorted() ?: listOf(-1)))
+                "files" to (it.onlyFiles?.sorted() ?: listOf(-1)),
+                "trackers" to it.userTrackers, "downloaded" to it.downloaded.get(), "uploaded" to it.uploaded.get(),
+                "seeded" to it.seededMillis())
         }))
     }
     fun restore(startRunning: Boolean = true) {
@@ -103,6 +115,10 @@ class Session(val stateDirectory: Path, listenPort: Int = 0, private val enableD
             // Add paused first: preserve every saved row before the first persistence write.
             val torrent = ManagedTorrent(this, hash, row.text("name") ?: hash.hex(), meta?.trackerTiers ?: parsed?.trackers.orEmpty().map { listOf(it) },
                 Path.of(row.text("output") ?: error("Missing output folder")), magnet, meta, files)
+            torrent.userTrackers = row.list("trackers").mapNotNull { (it as? BValue.Bytes)?.value?.toString(Charsets.UTF_8) }
+            row.long("downloaded")?.let { torrent.downloaded.set(it.coerceAtLeast(0)) }
+            row.long("uploaded")?.let { torrent.uploaded.set(it.coerceAtLeast(0)) }
+            row.long("seeded")?.let { torrent.restoreSeeded(it) }
             torrents.putIfAbsent(hash.hex(), torrent)
             if (row.long("running") == 1L && startRunning) torrent.start()
             else if (row.text("status") == TorrentStatus.STOPPED.name) torrent.pause(stopped = true, persist = false)
@@ -148,6 +164,60 @@ class ManagedTorrent internal constructor(
     private val trackerStarted = ConcurrentHashMap.newKeySet<String>()
     private val trackerCompleted = ConcurrentHashMap.newKeySet<String>()
     private val initialized = Any()
+    /** Trackers the user added, or that came with the same torrent added again; kept with the session. */
+    @Volatile var userTrackers: List<String> = emptyList()
+    /** Per tracker: how its last announce went ("working, 30 peers" or the error), for the Trackers tab. */
+    val trackerState = ConcurrentHashMap<String, String>()
+    private var seededBefore = 0L
+    @Volatile private var seedingSince = 0L
+    /** Set when the user starts a torrent that already reached its seeding limit: it seeds on until paused. */
+    @Volatile var ignoreSeedLimit = false
+
+    /** The tiers announced to: the torrent's own, the user's, then (public torrents only) the session's extra trackers. */
+    fun announceTiers(): List<List<String>> {
+        val own = trackerTiers + userTrackers.map { listOf(it) }
+        if (metadata?.private == true) return own
+        val have = own.flatten().toSet()
+        return own + session.extraTrackers.filter { it !in have }.map { listOf(it) }
+    }
+
+    /** Adds http, https and udp trackers not already listed; returns how many were new. */
+    fun addTrackers(urls: List<String>): Int {
+        val have = (trackerTiers.flatten() + userTrackers).toSet()
+        val fresh = urls.map { it.trim() }.filter { url ->
+            url !in have && url.length <= 4096 && runCatching { URI(url).scheme?.lowercase() in listOf("http", "https", "udp") && URI(url).host != null }.getOrDefault(false)
+        }.distinct()
+        if (fresh.isEmpty()) return 0
+        userTrackers = userTrackers + fresh
+        reannounce()
+        return fresh.size
+    }
+
+    /** Asks every tracker (and the DHT) for peers on the next tick instead of waiting for their intervals. */
+    fun reannounce() { trackerNext.clear(); lastDht = 0 }
+
+    /** A magnet link for sharing: the hash, the name and up to 20 trackers. */
+    fun magnetLink(): String {
+        fun enc(s: String) = java.net.URLEncoder.encode(s, Charsets.UTF_8)
+        return "magnet:?xt=urn:btih:$id&dn=${enc(name)}" + (trackerTiers.flatten() + userTrackers).distinct().take(20).joinToString("") { "&tr=${enc(it)}" }
+    }
+
+    /** Uploaded bytes against the torrent's (chosen) size. */
+    fun ratio(): Double {
+        val size = pieces?.selectedBytes()?.takeIf { it > 0 } ?: metadata?.totalLength ?: 0L
+        return if (size <= 0) 0.0 else uploaded.get().toDouble() / size
+    }
+
+    /** How long it has seeded in total, across launches. */
+    fun seededMillis(): Long = seededBefore + seedingSince.let { if (it > 0) System.currentTimeMillis() - it else 0 }
+    internal fun restoreSeeded(millis: Long) { seededBefore = millis.coerceAtLeast(0) }
+
+    /** True when a limit set in the session (ratio or minutes) is reached. */
+    fun seedLimitReached(): Boolean {
+        val ratioLimit = session.seedRatio
+        val minutes = session.seedMinutes
+        return (ratioLimit > 0 && ratio() >= ratioLimit) || (minutes > 0 && seededMillis() >= minutes * 60_000L)
+    }
 
     @Synchronized fun start() {
         if (running) return
@@ -162,6 +232,7 @@ class ManagedTorrent internal constructor(
     }
     @Synchronized fun pause(stopped: Boolean = false, persist: Boolean = true) {
         running = false; generation.incrementAndGet()
+        seedingSince.takeIf { it > 0 }?.let { seededBefore += System.currentTimeMillis() - it; seedingSince = 0 }
         dhtRequest?.cancel(true)
         connections.values.forEach { it.close() }
         connections.clear()
@@ -234,6 +305,7 @@ class ManagedTorrent internal constructor(
     fun addPeer(address: InetSocketAddress) = offerPeer(address, "manual")
     internal fun offerPeer(address: InetSocketAddress, source: String) {
         if (address.isUnresolved || address.port == 0 || address.address.isAnyLocalAddress || address.address.isMulticastAddress) return
+        if (session.blocklist.blocks(address.address)) return
         if (metadata?.private == true && source !in listOf("tracker", "manual")) return
         if (knownPeers.size < 2000) knownPeers.merge(address, source) { old, new -> if (new == "tracker") new else old }
     }
@@ -242,6 +314,12 @@ class ManagedTorrent internal constructor(
         refreshStatus()
         val now = System.currentTimeMillis()
         val epoch = generation.get()
+        if (status == TorrentStatus.SEEDING || status == TorrentStatus.FINISHED) {
+            if (seedingSince == 0L) seedingSince = now
+            // Seeding limits from the settings: stop once either is reached (unless the user started it again past them).
+            if (!ignoreSeedLimit && seedLimitReached()) { pause(stopped = true); session.save(); return }
+        } else seedingSince.takeIf { it > 0 }?.let { seededBefore += now - it; seedingSince = 0 }
+        val trackerTiers = announceTiers()
         if (metadata?.private != true && now - lastDht >= 60_000 && dhtRequest?.isDone != false) {
             lastDht = now
             dhtRequest = session.dht?.findPeers(hash, session.port, { isCurrent(epoch) && metadata?.private != true }) { if (isCurrent(epoch)) offerPeer(it, "dht") }
@@ -260,9 +338,13 @@ class ManagedTorrent internal constructor(
                             trackerStarted += url
                             if (event == "completed" || event == "started" && pieces?.completedBytes() == metadata?.totalLength) trackerCompleted += url
                             result.peers.forEach { offerPeer(it, "tracker") }
+                            trackerState[url] = "Working, ${result.peers.size} peers"
                             trackerNext[index] = System.currentTimeMillis() + result.intervalSeconds.coerceAtMost(86400) * 1000
                             success = true; break
-                        } catch (e: Exception) { discoveryError = e.message }
+                        } catch (e: Exception) {
+                            discoveryError = e.message
+                            trackerState[url] = "Not working: ${e.message ?: e.javaClass.simpleName}"
+                        }
                     }
                     if (!success) trackerNext[index] = System.currentTimeMillis() + 60_000
                 } finally { trackerBusy -= index }
@@ -295,7 +377,7 @@ class ManagedTorrent internal constructor(
         val tracker = pieces
         val total = tracker?.selectedBytes() ?: 0
         return TorrentSnapshot(id, name, if (total > 0) 100.0 * tracker!!.selectedCompletedBytes() / total else if (tracker != null) 100.0 else 0.0,
-            downloaded.get(), uploaded.get(), connections.size, status, error, output.toString())
+            downloaded.get(), uploaded.get(), connections.size, status, error, output.toString(), ratio(), seededMillis() / 1000)
     }
 }
 

@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.TravelExplore
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
@@ -56,7 +57,11 @@ fun App(ui: UiState, browser: Browser) {
         if (ui.tab == Tab.BROWSER && browser.view.canGoBack()) browser.back() else ui.tab = Tab.DOWNLOADS
     }
 
-    Scaffold(
+    // A torrent's details fill the screen (the other downloads keep the bottom sheet).
+    val torrentDetail = ui.detailId?.let { id -> items.firstOrNull { it.id == id && it.isTorrent } }
+    if (ui.feedsOpen) FeedsScreen(ui, snackbar) { ui.feedsOpen = false }
+    else if (torrentDetail != null) TorrentDetailsScreen(torrentDetail.id, snackbar, onClose = { ui.detailId = null }) { ui.message = it }
+    else Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
         bottomBar = {
             NavigationBar {
@@ -66,6 +71,10 @@ fun App(ui: UiState, browser: Browser) {
                         BadgedBox(badge = { if (active > 0) Badge { Text("$active") } }) { Icon(Icons.Outlined.Download, null) }
                     },
                     label = { Text(tr("Downloads")) },
+                )
+                NavigationBarItem(
+                    selected = ui.tab == Tab.SEARCH, onClick = { ui.tab = Tab.SEARCH },
+                    icon = { Icon(Icons.Outlined.TravelExplore, null) }, label = { Text(tr("Search")) },
                 )
                 NavigationBarItem(
                     selected = ui.tab == Tab.BROWSER, onClick = { ui.tab = Tab.BROWSER; browser.startIfNeeded() },
@@ -81,8 +90,9 @@ fun App(ui: UiState, browser: Browser) {
         Box(Modifier.padding(padding)) {
             when (ui.tab) {
                 Tab.DOWNLOADS -> DownloadsScreen(items, ui, onOpenBrowser = { ui.tab = Tab.BROWSER; browser.startIfNeeded() })
+                Tab.SEARCH -> SearchScreen(ui)
                 Tab.BROWSER -> BrowserScreen(browser, ui)
-                Tab.SETTINGS -> SettingsScreen(browser) { ui.message = it }
+                Tab.SETTINGS -> SettingsScreen(browser, onFeeds = { ui.feedsOpen = true }) { ui.message = it }
             }
         }
     }
@@ -127,7 +137,7 @@ fun App(ui: UiState, browser: Browser) {
     }
 
     ui.detailId?.let { id ->
-        items.firstOrNull { it.id == id }?.let { item -> DetailSheet(item, onDismiss = { ui.detailId = null }) { ui.message = it } }
+        items.firstOrNull { it.id == id }?.let { item -> if (!item.isTorrent) DetailSheet(item, onDismiss = { ui.detailId = null }) { ui.message = it } }
             ?: run { ui.detailId = null }
     }
 }

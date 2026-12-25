@@ -267,17 +267,20 @@ struct Engine {
     }
     explicit Engine(json const& config) : state(fs::u8path(config.at("state_dir").get<std::string>())), allow_local(config.value("allow_local_peers", false)), session(settings(config)) {
         private_directory(state);
-        if (!allow_local) {
-            lt::ip_filter filter;
-            for (auto const& range : std::vector<std::pair<std::string, std::string>>{
-                {"0.0.0.0","0.255.255.255"},{"10.0.0.0","10.255.255.255"},{"100.64.0.0","100.127.255.255"},
-                {"127.0.0.0","127.255.255.255"},{"169.254.0.0","169.254.255.255"},{"172.16.0.0","172.31.255.255"},
-                {"192.168.0.0","192.168.255.255"},{"224.0.0.0","255.255.255.255"},{"::","::1"},
-                {"fc00::","fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"},{"fe80::","febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff"},
-                {"ff00::","ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"}})
-                filter.add_rule(lt::make_address(range.first), lt::make_address(range.second), lt::ip_filter::blocked);
-            session.set_ip_filter(filter);
-        }
+        if (!allow_local) session.set_ip_filter(base_filter());
+    }
+    // Local and special-use addresses stay blocked unless the host opted in to local peers.
+    lt::ip_filter base_filter() const {
+        lt::ip_filter filter;
+        if (allow_local) return filter;
+        for (auto const& range : std::vector<std::pair<std::string, std::string>>{
+            {"0.0.0.0","0.255.255.255"},{"10.0.0.0","10.255.255.255"},{"100.64.0.0","100.127.255.255"},
+            {"127.0.0.0","127.255.255.255"},{"169.254.0.0","169.254.255.255"},{"172.16.0.0","172.31.255.255"},
+            {"192.168.0.0","192.168.255.255"},{"224.0.0.0","255.255.255.255"},{"::","::1"},
+            {"fc00::","fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"},{"fe80::","febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff"},
+            {"ff00::","ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"}})
+            filter.add_rule(lt::make_address(range.first), lt::make_address(range.second), lt::ip_filter::blocked);
+        return filter;
     }
     fs::path manifest(std::string const& id) const { return state / ("torrent-" + id + ".json"); }
     fs::path checkpoint(std::string const& id) const { return state / ("torrent-" + id + ".resume"); }
@@ -513,9 +516,47 @@ struct Engine {
         }
         if (action == "reannounce") { auto& j = job(r); j.handle.force_reannounce(); if (j.handle.status().has_metadata) j.handle.force_dht_announce(); return snapshot(j); }
         if (action == "settings") {
-            lt::settings_pack settings; settings.set_bool(lt::settings_pack::enable_dht,r.value("dht",true));
-            settings.set_int(lt::settings_pack::download_rate_limit,std::max(0,r.value("download_limit",0)));
-            settings.set_int(lt::settings_pack::upload_rate_limit,std::max(0,r.value("upload_limit",0))); session.apply_settings(settings); return {{"configured",true}};
+            // Only the keys present change, so a host can update one setting (for example "listen" after a network change).
+            lt::settings_pack settings;
+            if (r.contains("dht")) settings.set_bool(lt::settings_pack::enable_dht,r["dht"].get<bool>());
+            if (r.contains("download_limit")) settings.set_int(lt::settings_pack::download_rate_limit,std::max(0,r["download_limit"].get<int>()));
+            if (r.contains("upload_limit")) settings.set_int(lt::settings_pack::upload_rate_limit,std::max(0,r["upload_limit"].get<int>()));
+            if (r.contains("port_forwarding")) {
+                bool on = r["port_forwarding"].get<bool>();
+                settings.set_bool(lt::settings_pack::enable_upnp,on); settings.set_bool(lt::settings_pack::enable_natpmp,on);
+            }
+            if (r.contains("encryption")) {
+                auto encryption = r["encryption"].get<std::string>();
+                int policy = encryption == "require" ? lt::settings_pack::pe_forced : encryption == "off" ? lt::settings_pack::pe_disabled : lt::settings_pack::pe_enabled;
+                settings.set_int(lt::settings_pack::out_enc_policy,policy); settings.set_int(lt::settings_pack::in_enc_policy,policy);
+                settings.set_int(lt::settings_pack::allowed_enc_level,encryption == "require" ? lt::settings_pack::pe_rc4 : lt::settings_pack::pe_both);
+            }
+            if (r.contains("listen")) {
+                auto listen = r["listen"].get<std::string>();
+                if (listen.empty() || listen.size() > 4096) throw std::runtime_error("Invalid listen interfaces");
+                settings.set_str(lt::settings_pack::listen_interfaces,listen);
+                listen_v4 = 0; listen_loopback = 0;
+            }
+            session.apply_settings(settings); return {{"configured",true}};
+        }
+        if (action == "ip_filter") {
+            // A user blocklist ([[first,last],...]) on top of the built-in rules; no "ranges" clears it. Bad entries are skipped.
+            auto filter = base_filter(); int count = 0;
+            if (r.contains("ranges")) {
+                auto const& ranges = r["ranges"];
+                if (!ranges.is_array() || ranges.size() > 1000000) throw std::runtime_error("Invalid IP filter");
+                for (auto const& range : ranges) {
+                    if (!range.is_array() || range.size() != 2 || !range[0].is_string() || !range[1].is_string()) continue;
+                    try {
+                        auto first = lt::make_address(range[0].get<std::string>());
+                        auto last = lt::make_address(range[1].get<std::string>());
+                        if (first.is_v4() != last.is_v4()) continue;
+                        if (last < first) std::swap(first, last);
+                        filter.add_rule(first, last, lt::ip_filter::blocked); ++count;
+                    } catch (std::exception const&) { }
+                }
+            }
+            session.set_ip_filter(filter); return {{"blocked",count}};
         }
         throw std::runtime_error("Unknown native torrent action");
     }

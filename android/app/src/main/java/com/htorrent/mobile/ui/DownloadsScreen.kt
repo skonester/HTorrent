@@ -256,7 +256,10 @@ fun statusText(item: DownloadItem): String = when (item.status) {
     Status.QUEUED -> tr("Waiting")
     Status.PAUSED -> tr("Paused") + (item.size?.let { " · ${Format.size(item.written)} of ${Format.size(it)}" } ?: "")
     Status.LATER -> tr("Download later") + (item.size?.let { " · ${Format.size(it)}" } ?: "")
-    Status.COMPLETE -> Format.size(item.size ?: item.written) + " · " + DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(item.finishedAt ?: item.addedAt))
+    Status.COMPLETE -> item.torrent?.takeIf { it.seeding }?.let { t ->
+        listOf(tr("Seeding"), Format.speed(t.uploadSpeed).let { if (it.isEmpty()) "" else "↑ $it" }, "ratio " + String.format(java.util.Locale.US, "%.2f", t.ratio))
+            .filter { it.isNotEmpty() }.joinToString(" · ")
+    } ?: (Format.size(item.size ?: item.written) + " · " + DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(item.finishedAt ?: item.addedAt)))
     Status.FAILED -> item.error ?: tr("Failed")
 }
 
@@ -424,14 +427,14 @@ fun DetailSheet(item: DownloadItem, onDismiss: () -> Unit, message: (String) -> 
     }
 }
 
-private fun open(context: android.content.Context, item: DownloadItem, message: (String) -> Unit) {
+internal fun open(context: android.content.Context, item: DownloadItem, message: (String) -> Unit) {
     val uri = item.contentUri?.let { Uri.parse(it) } ?: return message("The file is not available")
     val type = context.contentResolver.getType(uri) ?: "*/*"
     val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, type).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     runCatching { context.startActivity(Intent.createChooser(intent, tr("Open with"))) }.onFailure { message("No app can open this file") }
 }
 
-private fun share(context: android.content.Context, item: DownloadItem, message: (String) -> Unit) {
+internal fun share(context: android.content.Context, item: DownloadItem, message: (String) -> Unit) {
     val uri = item.contentUri?.let { Uri.parse(it) } ?: return message("The file is not available")
     val intent = Intent(Intent.ACTION_SEND).setType(context.contentResolver.getType(uri) ?: "*/*")
         .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

@@ -94,7 +94,7 @@ class SearchTest {
         TorrentSearch().use { search ->
             val all = search.providers.map { it.name }.toSet()
             fun names(query: TorrentQuery) = search.providersFor(query, all).map { it.name }
-            assertEquals(listOf("PirateBay", "YTS", "Nyaa", "1337x"), names(TorrentQuery(content = "ubuntu")))
+            assertEquals(listOf("PirateBay", "YTS", "Nyaa", "1337x", "Internet Archive"), names(TorrentQuery(content = "ubuntu")))
             assertEquals(listOf("YTS", "EZTV"), names(TorrentQuery(imdbId = "tt0944947")))
             assertEquals(listOf("EZTV"), names(TorrentQuery(imdbId = "tt0944947", category = Category.TV)))
             assertEquals(listOf("Nyaa"), names(TorrentQuery(content = "x", category = Category.ANIME)))

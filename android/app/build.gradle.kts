@@ -93,6 +93,8 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    // Torrent search reads some sites' pages (Nyaa, 1337x) and Torznab feeds; the same version as the desktop app.
+    implementation("org.jsoup:jsoup:1.21.2")
     // Video engine: yt-dlp (with Python) and ffmpeg, the same engine as the Mac and Windows apps.
     val youtubedlAndroid = "0.18.1"
     implementation("io.github.junkfood02.youtubedl-android:library:$youtubedlAndroid")
@@ -100,4 +102,6 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     testImplementation("junit:junit:4.13.2")
+    // Android's own org.json is a stub in unit tests; the real one checks the saved torrent data.
+    testImplementation("org.json:json:20240303")
 }

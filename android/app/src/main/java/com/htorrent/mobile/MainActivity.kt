@@ -32,11 +32,12 @@ class HTorrentApp : Application() {
         Downloads.init(this)
         Notifier.channels(this)
         Scheduler.apply(this)
+        com.htorrent.mobile.service.Automation.schedule(this)
         VideoEngine.init(this)
     }
 }
 
-enum class Tab { DOWNLOADS, BROWSER, SETTINGS }
+enum class Tab { DOWNLOADS, SEARCH, BROWSER, SETTINGS }
 
 /** Shared UI state: which tab is open and which add window or menu is showing. */
 class UiState {
@@ -48,6 +49,8 @@ class UiState {
     var addTorrent by mutableStateOf<String?>(null)
     var longPress by mutableStateOf<Pair<Offer, Boolean>?>(null)
     var detailId by mutableStateOf<Long?>(null)
+    /** The RSS feeds screen (from Search or Settings). */
+    var feedsOpen by mutableStateOf(false)
     var message by mutableStateOf<String?>(null)
     var showFound by mutableStateOf(false)
 }
@@ -88,6 +91,8 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         Downloads.pump()
+        Downloads.appOpened()
+        com.htorrent.mobile.service.Automation.appOpened(this)
     }
 
     /** Links shared from other apps, "Open with" web links, and taps on notifications. */

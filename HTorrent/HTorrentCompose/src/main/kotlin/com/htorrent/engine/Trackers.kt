@@ -1,5 +1,7 @@
 // Kotlin adaptation of rqbit/crates/tracker_comms HTTP and UDP announce protocols.
 // Copyright 2021 Igor Katson. Licensed under Apache-2.0.
+// The public trackers and tracker-list reading are adapted from Dlora (https://github.com/Amitk2108/dlora).
+// Copyright (C) 2026 Amit Kumar and the Dlora contributors. Modified for HTorrent by Skonester on 2026-12-24 (GPL-3.0).
 package com.htorrent.engine
 
 import java.net.*
@@ -11,6 +13,22 @@ data class Announce(val hash: ByteArray, val peerId: ByteArray, val port: Int, v
 data class TrackerResponse(val peers: List<InetSocketAddress>, val intervalSeconds: Long)
 
 object Trackers {
+    /** Commonly working public trackers (the same list as search's magnet links and the Android app). */
+    val PUBLIC = listOf(
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.stealth.si:80/announce",
+        "udp://tracker.torrent.eu.org:451/announce",
+        "udp://exodus.desync.com:6969/announce",
+        "udp://open.demonii.com:1337/announce",
+        "udp://explodie.org:6969/announce",
+        "udp://tracker.openbittorrent.com:6969/announce",
+    )
+
+    /** Tracker addresses in a list (one per line, as ngosang/trackerslist publishes them); blank lines and comments skipped. */
+    fun parseList(text: String): List<String> = text.lineSequence().map { it.trim() }
+        .filter { !it.startsWith("#") && runCatching { URI(it).scheme?.lowercase() in listOf("http", "https", "udp") && URI(it).host != null }.getOrDefault(false) }
+        .distinct().take(200).toList()
+
     fun announce(url: String, fields: Announce): TrackerResponse = when (URI(url).scheme?.lowercase()) {
         "http", "https" -> http(url, fields)
         "udp" -> udp(URI(url), fields)
@@ -22,7 +40,7 @@ object Trackers {
             "&downloaded=${f.downloaded}&left=${f.left}&compact=1&numwant=100" + if (f.event.isNotEmpty()) "&event=${f.event}" else ""
         val connection = URL(url + if ('?' in url) "&$query" else "?$query").openConnection() as HttpURLConnection
         connection.connectTimeout = 10_000; connection.readTimeout = 15_000
-        connection.setRequestProperty("User-Agent", "HTorrent/1.0")
+        connection.setRequestProperty("User-Agent", "HTorrent/2.0")
         try {
             require(connection.responseCode in 200..299) { "Tracker HTTP ${connection.responseCode}" }
             val bytes = connection.inputStream.use { it.readNBytes(2 * 1024 * 1024 + 1) }

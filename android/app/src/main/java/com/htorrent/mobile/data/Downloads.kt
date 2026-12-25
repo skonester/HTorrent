@@ -69,6 +69,7 @@ object Downloads {
         store = ListStore(app)
         secrets = SecretStore(app)
         settings = Settings(app)
+        com.htorrent.mobile.torrent.TorrentEngine.init(app, settings)
         limiter.bytesPerSecond = settings.speedLimitKB * 1024
         // Downloads that were running when the app stopped continue.
         _items.value = store.load().map { if (it.status == Status.DOWNLOADING) it.copy(status = Status.QUEUED, speed = 0) else it.copy(speed = 0) }
@@ -91,8 +92,14 @@ object Downloads {
     /** Adds a torrent whose files were chosen in the Add Torrent window. */
     @Synchronized fun addTorrent(info: com.htorrent.mobile.torrent.TorrentInfo, startNow: Boolean): Long {
         val key = info.source.ifEmpty { "torrent:" + info.infoHash }
-        _items.value.firstOrNull { it.torrent?.infoHash == info.infoHash && it.status != Status.COMPLETE }?.let { existing ->
-            if (startNow && existing.status !in listOf(Status.DOWNLOADING, Status.QUEUED)) resume(existing.id)
+        // The same torrent again (still downloading, or seeding): its trackers join the one in the list.
+        _items.value.firstOrNull {
+            it.torrent?.infoHash.equals(info.infoHash, ignoreCase = true) && (it.status != Status.COMPLETE || it.torrent?.seeding == true)
+        }?.let { existing ->
+            val old = existing.torrent!!
+            val merged = (old.trackers + info.trackers).distinct()
+            if (merged.size != old.trackers.size) updateTorrent(existing.id) { it.copy(trackers = merged) }
+            if (startNow && existing.status !in listOf(Status.DOWNLOADING, Status.QUEUED, Status.COMPLETE)) resume(existing.id)
             return existing.id
         }
         val id = maxOf(System.currentTimeMillis(), (_items.value.maxOfOrNull { it.id } ?: 0) + 1)
@@ -104,56 +111,188 @@ object Downloads {
         return id
     }
 
-    private fun startTorrent(item: DownloadItem) {
+    /** Finished torrents sharing from the app's storage. They don't take a download slot. */
+    private val seeders = mutableMapOf<Long, com.htorrent.mobile.torrent.TorrentJob>()
+    /** Saving finished torrents and cleaning up after seeding, one at a time and in order (a save before its cleanup). */
+    private val torrentIo = Executors.newSingleThreadExecutor()
+
+    private fun engineId(id: Long) = com.htorrent.mobile.torrent.TorrentEngine.jobId(id)
+
+    private fun startTorrent(item: DownloadItem, seedOnly: Boolean = false) {
         val id = item.id
         val info = item.torrent!!
-        val job = com.htorrent.mobile.torrent.TorrentJob(info, torrentState(id), torrentDir(id), settings.speedLimitKB,
+        lateinit var job: com.htorrent.mobile.torrent.TorrentJob
+        job = com.htorrent.mobile.torrent.TorrentJob(app, id, info, torrentDir(id), torrentState(id), settings, seedOnly,
             object : com.htorrent.mobile.torrent.TorrentListener {
-                override fun progress(received: Long, wanted: Long, downloadSpeed: Long, uploadSpeed: Long, peers: Int, seeds: Int, seedsTotal: Int, peersTotal: Int) {
+                override fun progress(snap: org.json.JSONObject) {
                     update(id, save = false) {
                         if (it.status != Status.DOWNLOADING) it
-                        else it.copy(written = received, size = wanted.takeIf { w -> w > 0 } ?: it.size, speed = downloadSpeed,
-                            torrent = it.torrent?.copy(peers = peers, seeds = seeds, seedsTotal = seedsTotal, peersTotal = peersTotal, uploadSpeed = uploadSpeed))
+                        else it.copy(written = snap.optLong("received"), size = snap.optLong("wanted_size").takeIf { w -> w > 0 } ?: it.size,
+                            speed = snap.optLong("download_speed"), torrent = it.torrent?.withStats(snap))
                     }
                 }
 
-                override fun finished(folder: File, files: List<com.htorrent.mobile.torrent.TorrentFileInfo>) {
-                    synchronized(this@Downloads) { transfers.remove(id) }
-                    try {
-                        // Each file goes to Downloads (or the chosen folder), named after the torrent when it has several.
-                        var first: Publisher.Saved? = null
-                        for (f in files) {
-                            val source = File(folder, f.path)
-                            val base = f.path.substringAfterLast('/')
-                            val name = if (files.size == 1) base else FileNames.sanitize(info.name + " - " + base)
-                            val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(base.substringAfterLast('.', "").lowercase())
-                            val saved = Publisher.publish(app, source, name, mime, settings.categoryFolders, settings.saveTree)
-                            if (first == null) first = saved
-                        }
-                        update(id) {
-                            it.copy(status = Status.COMPLETE, written = info.selectedSize, size = info.selectedSize, speed = 0,
-                                fileName = if (files.size == 1) first!!.name else it.fileName,
-                                contentUri = first?.uri?.toString(), savedPath = first?.path, finishedAt = System.currentTimeMillis(), error = null)
-                        }
-                        folder.deleteRecursively(); torrentState(id).deleteRecursively()
-                        get(id)?.let { Notifier.finished(app, it) }
-                    } catch (e: Exception) {
-                        update(id) { it.copy(status = Status.FAILED, speed = 0, error = "Could not save to Downloads: ${e.message}") }
-                    }
+                override fun finished(folder: File, files: List<com.htorrent.mobile.torrent.TorrentFileInfo>, seeding: Boolean) {
+                    synchronized(this@Downloads) { transfers.remove(id); if (seeding) seeders[id] = job }
+                    update(id, save = false) { it.copy(speed = 0, written = info.selectedSize) }
+                    torrentIo.execute { saveTorrent(id, info, folder, files, seeding) }
                     main.post { pump() }
                 }
 
+                override fun seeding(snap: org.json.JSONObject) {
+                    update(id, save = false) { it.copy(torrent = it.torrent?.withStats(snap)) }
+                }
+
+                override fun seedingEnded() {
+                    synchronized(this@Downloads) { transfers.remove(id); seeders.remove(id) }
+                    torrentIo.execute { cleanUpTorrent(id) }
+                }
+
                 override fun failed(message: String) {
-                    synchronized(this@Downloads) { transfers.remove(id) }
+                    val wasSeeding = synchronized(this@Downloads) { transfers.remove(id); seeders.remove(id) != null }
+                    // A torrent that fails while seeding is still a finished download: only the sharing stops.
+                    if (wasSeeding || get(id)?.status == Status.COMPLETE) { torrentIo.execute { cleanUpTorrent(id) }; return }
                     update(id) { it.copy(status = Status.FAILED, error = message, speed = 0) }
                     get(id)?.let { Notifier.failed(app, it) }
                     main.post { pump() }
                 }
             })
-        transfers[id] = job
-        update(id) { it.copy(status = Status.DOWNLOADING, error = null) }
+        if (seedOnly) seeders[id] = job
+        else {
+            transfers[id] = job
+            update(id) { it.copy(status = Status.DOWNLOADING, error = null) }
+        }
         job.start()
     }
+
+    /**
+     * Copies a finished torrent's files to Downloads (or the chosen folder), named after the torrent when it has several.
+     * Without seeding, the app's copy goes right after ([cleanUpTorrent] follows when the engine lets go of it).
+     */
+    private fun saveTorrent(id: Long, info: com.htorrent.mobile.torrent.TorrentInfo, folder: File, files: List<com.htorrent.mobile.torrent.TorrentFileInfo>, seeding: Boolean) {
+        try {
+            var first: Publisher.Saved? = null
+            for (f in files) {
+                val source = File(folder, f.path)
+                val base = f.path.substringAfterLast('/')
+                val name = if (files.size == 1) base else FileNames.sanitize(info.name + " - " + base)
+                val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(base.substringAfterLast('.', "").lowercase())
+                val saved = Publisher.publish(app, source, name, mime, settings.categoryFolders, settings.saveTree)
+                if (first == null) first = saved
+            }
+            update(id) {
+                it.copy(status = Status.COMPLETE, written = info.selectedSize, size = info.selectedSize, speed = 0,
+                    fileName = if (files.size == 1) first!!.name else it.fileName,
+                    contentUri = first?.uri?.toString(), savedPath = first?.path, finishedAt = System.currentTimeMillis(), error = null,
+                    torrent = it.torrent?.copy(seeding = seeding && synchronized(this) { id in seeders }))
+            }
+            get(id)?.let { Notifier.finished(app, it) }
+        } catch (e: Exception) {
+            update(id) { it.copy(status = Status.FAILED, speed = 0, error = "Could not save to Downloads: ${e.message}") }
+            stopSeeding(id)
+        }
+    }
+
+    /** The torrent is done in the engine: its task, checkpoint and the app's copy of its files go. Runs on [torrentIo]. */
+    private fun cleanUpTorrent(id: Long) {
+        // Saving to Downloads failed: keep the data and the checkpoint, so Try again saves it without downloading again.
+        if (get(id)?.status == Status.FAILED) return
+        com.htorrent.mobile.torrent.TorrentEngine.forget(engineId(id))
+        torrentDir(id).deleteRecursively(); torrentState(id).deleteRecursively()
+        update(id) { it.copy(torrent = it.torrent?.copy(seeding = false, uploadSpeed = 0, peers = 0, seeds = 0)) }
+    }
+
+    /** Stops sharing a finished torrent for good. */
+    fun stopSeeding(id: Long) {
+        val job = synchronized(this) { seeders.remove(id) }
+        job?.pause()
+        torrentIo.execute { cleanUpTorrent(id) }
+    }
+
+    /** Seeding was turned off in the settings (or from the notification): every finished torrent stops sharing. */
+    fun stopAllSeeding() {
+        val ids = synchronized(this) { seeders.keys.toList() } + _items.value.filter { it.torrent?.seeding == true }.map { it.id }
+        ids.distinct().forEach { stopSeeding(it) }
+    }
+
+    /**
+     * The app came to the front: finished torrents that were seeding when it stopped share again. Only from the app
+     * itself, because Android lets a foreground service start then (not from the background).
+     */
+    fun appOpened() {
+        if (!::app.isInitialized) return
+        val waiting = _items.value.filter { it.status == Status.COMPLETE && it.torrent?.seeding == true && synchronized(this) { it.id !in seeders } }
+        if (waiting.isEmpty()) return
+        if (!settings.torrentSeed || !settings.torrentsEnabled || !com.htorrent.mobile.torrent.TorrentEngine.available) {
+            waiting.forEach { stopSeeding(it.id) }; return
+        }
+        if (!onWifiOrNotNeeded()) return
+        // Only from the app's own complete copy: without it the engine would quietly download the torrent again.
+        val (ready, gone) = waiting.partition { d -> d.torrent!!.selectedFiles.all { File(torrentDir(d.id), it.path).exists() } }
+        gone.forEach { stopSeeding(it.id) }
+        if (ready.isEmpty()) return
+        synchronized(this) { ready.forEach { startTorrent(it, seedOnly = true) } }
+        DownloadService.start(app)
+    }
+
+    private fun updateTorrent(id: Long, change: (com.htorrent.mobile.torrent.TorrentInfo) -> com.htorrent.mobile.torrent.TorrentInfo) =
+        update(id) { item -> item.torrent?.let { item.copy(torrent = change(it)) } ?: item }
+
+    /** Changes the engine's copy of a running torrent; one that isn't running uses its new choices when it starts. */
+    private fun reconfigure(id: Long, changes: org.json.JSONObject) =
+        torrentIo.execute { com.htorrent.mobile.torrent.TorrentEngine.configure(engineId(id), changes) }
+
+    /** New file choices for an unfinished torrent (0 = skip, 4 = normal, 7 = high). */
+    fun setTorrentFiles(id: Long, priorities: List<Int>) {
+        val item = get(id) ?: return
+        if (item.status == Status.COMPLETE || priorities.none { it > 0 }) return
+        update(id) { d -> d.torrent?.let { t -> val n = t.copy(priorities = priorities); d.copy(torrent = n, size = n.selectedSize) } ?: d }
+        reconfigure(id, org.json.JSONObject().put("priorities", org.json.JSONArray(priorities)))
+    }
+
+    /** This torrent's own speed limits in KB/s (0 = none). */
+    fun setTorrentLimits(id: Long, downKB: Long, upKB: Long) {
+        updateTorrent(id) { it.copy(downloadLimitKB = downKB.coerceAtLeast(0), uploadLimitKB = upKB.coerceAtLeast(0)) }
+        reconfigure(id, org.json.JSONObject().put("download_limit", com.htorrent.mobile.torrent.TorrentJob.kb(downKB))
+            .put("upload_limit", com.htorrent.mobile.torrent.TorrentJob.kb(upKB)))
+    }
+
+    fun setTorrentSequential(id: Long, on: Boolean) {
+        updateTorrent(id) { it.copy(sequential = on) }
+        reconfigure(id, org.json.JSONObject().put("sequential", on))
+    }
+
+    /** Adds trackers to a torrent, kept for later runs and used right away if it is running. Returns how many were new. */
+    fun addTorrentTrackers(id: Long, urls: List<String>): Int {
+        val t = get(id)?.torrent ?: return 0
+        val fresh = com.htorrent.mobile.torrent.TorrentPreview.usableTrackers(urls.map { it.trim() }).filter { it !in t.trackers }.distinct()
+        if (fresh.isEmpty()) return 0
+        updateTorrent(id) { it.copy(trackers = it.trackers + fresh) }
+        get(id)?.torrent?.let { info ->
+            reconfigure(id, org.json.JSONObject().put("trackers", org.json.JSONArray(com.htorrent.mobile.torrent.Trackers.forTorrent(app, settings, info))))
+        }
+        return fresh.size
+    }
+
+    /**
+     * The torrent settings changed: the open engine session and every torrent in it follow them right away.
+     * [trackers]: the extra-tracker settings changed too (replacing a torrent's trackers makes it announce again).
+     */
+    fun applyTorrentSettings(trackers: Boolean = false) {
+        torrentIo.execute { com.htorrent.mobile.torrent.TorrentEngine.applySettings() }
+        _items.value.filter { it.isTorrent && (it.status != Status.COMPLETE || it.torrent?.seeding == true) }.forEach { item ->
+            val info = item.torrent ?: return@forEach
+            val changes = org.json.JSONObject()
+                .put("seed", settings.torrentSeed).put("ratio_limit", settings.torrentSeedRatio.toDouble())
+                .put("seed_seconds", (settings.torrentSeedMinutes * 60).coerceAtLeast(0)).put("max_connections", settings.torrentConnections)
+            if (trackers) changes.put("trackers", org.json.JSONArray(com.htorrent.mobile.torrent.Trackers.forTorrent(app, settings, info)))
+            reconfigure(item.id, changes)
+        }
+    }
+
+    /** "recheck" (read the files again) or "reannounce" (ask the trackers and DHT for peers now). False when not running. */
+    fun torrentAction(id: Long, action: String, done: (Boolean) -> Unit = {}) =
+        torrentIo.execute { val ok = com.htorrent.mobile.torrent.TorrentEngine.action(engineId(id), action); main.post { done(ok) } }
 
     @Synchronized private fun update(id: Long, save: Boolean = true, change: (DownloadItem) -> DownloadItem) {
         _items.value = _items.value.map { if (it.id == id) change(it) else it }
@@ -227,7 +366,11 @@ object Downloads {
         secrets.put(id, secrets.get(id).copy(user = user.ifEmpty { null }, password = password.ifEmpty { null }))
     }
 
-    fun pauseAll() { _items.value.filter { it.isActive }.forEach { pause(it.id) } }
+    /** "Pause all" in the notification: downloads pause and finished torrents stop seeding. */
+    fun pauseAll() {
+        _items.value.filter { it.isActive }.forEach { pause(it.id) }
+        stopAllSeeding()
+    }
 
     fun startAll() {
         _items.value.filter { it.status in listOf(Status.PAUSED, Status.LATER, Status.FAILED) }.forEach { item ->
@@ -247,6 +390,7 @@ object Downloads {
     fun remove(id: Long, deleteFile: Boolean) {
         val t = synchronized(this) { transfers.remove(id) }
         t?.pause()
+        synchronized(this) { seeders.remove(id) }?.pause()
         val item = get(id) ?: return
         synchronized(this) { _items.value = _items.value.filterNot { it.id == id } }
         persist()
@@ -255,6 +399,8 @@ object Downloads {
             Thread.sleep(300)
             partFile(id).delete()
             videoDir(id).deleteRecursively()
+            // The engine lets go of the torrent (and forgets its checkpoint) before its files are deleted.
+            if (item.isTorrent) com.htorrent.mobile.torrent.TorrentEngine.forget(engineId(id))
             torrentDir(id).deleteRecursively(); torrentState(id).deleteRecursively()
             if (deleteFile) item.contentUri?.let { Publisher.delete(app, it) }
         }
@@ -269,6 +415,7 @@ object Downloads {
     fun setSpeedLimit(kb: Long) {
         settings.speedLimitKB = kb
         limiter.bytesPerSecond = kb * 1024
+        com.htorrent.mobile.torrent.TorrentEngine.applySettings()
     }
 
     private fun onWifiOrNotNeeded(): Boolean {
@@ -408,6 +555,8 @@ object Downloads {
             t?.pause()
             update(item.id) { it.copy(status = Status.QUEUED, speed = 0) }
         }
+        // Seeding stops for now and goes on the next time the app is opened (appOpened).
+        synchronized(this) { seeders.values.toList().also { seeders.clear() } }.forEach { it.pause() }
     }
 
     /** Screenshots only (debug builds): replaces the list with sample downloads. */
@@ -417,5 +566,8 @@ object Downloads {
     }
 
     val activeCount: Int get() = _items.value.count { it.status == Status.DOWNLOADING }
+    /** Finished torrents sharing right now. */
+    val seedingCount: Int get() = synchronized(this) { seeders.size }
+    val seedingItems: List<DownloadItem> get() = synchronized(this) { seeders.keys.toSet() }.let { ids -> _items.value.filter { it.id in ids } }
     val totalSpeed: Long get() = _items.value.filter { it.status == Status.DOWNLOADING }.sumOf { it.speed }
 }

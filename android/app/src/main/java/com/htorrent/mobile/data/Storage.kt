@@ -137,6 +137,38 @@ class Settings(context: Context) {
     var saveTreeName: String get() = p.getString("saveTreeName", "") ?: ""; set(v) = p.edit().putString("saveTreeName", v).apply()
     /** Torrents stay off until the user turns them on (peers and trackers can see the phone's IP address). */
     var torrentsEnabled: Boolean get() = p.getBoolean("torrents", true); set(v) = p.edit().putBoolean("torrents", v).apply()
+    /** Finds peers without trackers (DHT). Private torrents never use it. */
+    var torrentDht: Boolean get() = p.getBoolean("torrentDht", true); set(v) = p.edit().putBoolean("torrentDht", v).apply()
+    /** Asks the router to forward the torrent port (UPnP and NAT-PMP): more peers can connect to the phone. */
+    var torrentPortForwarding: Boolean get() = p.getBoolean("torrentPortForwarding", false); set(v) = p.edit().putBoolean("torrentPortForwarding", v).apply()
+    /** "prefer", "require" or "off", as the desktop engine names them. */
+    var torrentEncryption: String get() = p.getString("torrentEncryption", "prefer") ?: "prefer"
+        set(v) = p.edit().putString("torrentEncryption", v.takeIf { it in listOf("prefer", "require", "off") } ?: "prefer").apply()
+    /** Keep sharing (seeding) a torrent after it finishes, until the limits below. */
+    var torrentSeed: Boolean get() = p.getBoolean("torrentSeed", false); set(v) = p.edit().putBoolean("torrentSeed", v).apply()
+    /** Stop seeding at this upload ratio (uploaded ÷ size); 0 = no ratio limit. */
+    var torrentSeedRatio: Float get() = p.getFloat("torrentSeedRatio", 1f); set(v) = p.edit().putFloat("torrentSeedRatio", v.coerceIn(0f, 100f)).apply()
+    /** Stop seeding after this many minutes; 0 = no time limit. */
+    var torrentSeedMinutes: Int get() = p.getInt("torrentSeedMinutes", 0); set(v) = p.edit().putInt("torrentSeedMinutes", v.coerceIn(0, 7 * 24 * 60)).apply()
+    /** Upload limit for all torrents together, KB/s; 0 = no limit. */
+    var torrentUploadLimitKB: Long get() = p.getLong("torrentUploadKB", 0); set(v) = p.edit().putLong("torrentUploadKB", v.coerceAtLeast(0)).apply()
+    /** The incoming torrent port: chosen at random once, then kept so router port forwarding keeps working. */
+    val torrentPort: Int get() = p.getInt("torrentPort", 0).takeIf { it in 1024..65535 }
+        ?: (20000 + java.util.Random().nextInt(40000)).also { p.edit().putInt("torrentPort", it).apply() }
+    /** Connections per torrent. */
+    var torrentConnections: Int get() = p.getInt("torrentConnections", 80); set(v) = p.edit().putInt("torrentConnections", v.coerceIn(10, 300)).apply()
+    /** Adds well-known public trackers to public torrents (never to private ones). */
+    var torrentPublicTrackers: Boolean get() = p.getBoolean("torrentPublicTrackers", true); set(v) = p.edit().putBoolean("torrentPublicTrackers", v).apply()
+    /** A plain-text list of trackers (one per line) fetched once a day and added like the public trackers; blank = off. */
+    var torrentTrackerListUrl: String get() = p.getString("torrentTrackerList", "") ?: ""; set(v) = p.edit().putString("torrentTrackerList", v.trim()).apply()
+    /** An IP blocklist address (P2P, eMule .dat or CIDR lines, plain or compressed); blank = no blocklist. */
+    var torrentIpFilterUrl: String get() = p.getString("torrentIpFilter", "") ?: ""; set(v) = p.edit().putString("torrentIpFilter", v.trim()).apply()
+    /** A folder (Android folder-picker address) whose new .torrent files start by themselves; blank = off. */
+    var torrentWatchFolder: String get() = p.getString("torrentWatch", "") ?: ""; set(v) = p.edit().putString("torrentWatch", v.trim()).apply()
+    /** How often feeds and the watch folder are checked in the background, in minutes (Android allows 15 at least). */
+    var feedMinutes: Int get() = p.getInt("feedMinutes", 30); set(v) = p.edit().putInt("feedMinutes", v.coerceIn(15, 24 * 60)).apply()
+    /** Background checks (feeds, watch folder) only on Wi-Fi. */
+    var feedWifiOnly: Boolean get() = p.getBoolean("feedWifiOnly", false); set(v) = p.edit().putBoolean("feedWifiOnly", v).apply()
 }
 
 /** The browser's bookmarks (bookmarks.txt in the app's private folder). */

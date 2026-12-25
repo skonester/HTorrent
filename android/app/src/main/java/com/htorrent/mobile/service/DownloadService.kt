@@ -33,7 +33,8 @@ class DownloadService : Service() {
     private val handler = Handler(Looper.getMainLooper())
     private val tick = object : Runnable {
         override fun run() {
-            if (Downloads.activeCount == 0 && Downloads.items.value.none { it.status == com.htorrent.mobile.data.Status.QUEUED }) {
+            // Finished torrents that keep seeding need the service too.
+            if (Downloads.activeCount == 0 && Downloads.seedingCount == 0 && Downloads.items.value.none { it.status == com.htorrent.mobile.data.Status.QUEUED }) {
                 stopForegroundCompat(); stopSelf(); return
             }
             NotificationManagerCompat.from(this@DownloadService).let {
@@ -101,7 +102,7 @@ fun canNotify(context: Context): Boolean =
 object Notifier {
     const val ONGOING_ID = 1
     private const val CH_PROGRESS = "progress"
-    private const val CH_DONE = "done"
+    const val CH_DONE = "done"
 
     fun channels(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java)
@@ -117,13 +118,21 @@ object Notifier {
         val active = Downloads.items.value.filter { it.status == com.htorrent.mobile.data.Status.DOWNLOADING }
         val size = active.sumOf { it.size ?: 0 }
         val written = active.sumOf { it.written }
-        val title = when (active.size) {
-            0 -> tr("Preparing downloads")
-            1 -> active[0].fileName
+        val seeding = Downloads.seedingItems
+        val onlySeeding = active.isEmpty() && seeding.isNotEmpty()
+        val title = when {
+            onlySeeding -> if (seeding.size == 1) "Seeding ${seeding[0].fileName}" else "Seeding ${seeding.size} torrents"
+            active.isEmpty() -> tr("Preparing downloads")
+            active.size == 1 -> active[0].fileName
             else -> "Downloading ${active.size} files"
         }
-        val speed = Format.speed(Downloads.totalSpeed)
-        val text = listOf(if (size > 0) "${Format.size(written)} of ${Format.size(size)}" else Format.size(written), speed)
+        val upload = seeding.sumOf { it.torrent?.uploadSpeed ?: 0 }
+        val text = if (onlySeeding) {
+            listOf(Format.speed(upload).let { if (it.isEmpty()) "" else "↑ $it" },
+                seeding.mapNotNull { it.torrent?.ratio }.maxOrNull()?.let { "ratio %.2f".format(java.util.Locale.US, it) } ?: "")
+                .filter { it.isNotEmpty() }.joinToString(" · ").ifEmpty { tr("Sharing with other peers") }
+        } else listOf(if (size > 0) "${Format.size(written)} of ${Format.size(size)}" else Format.size(written), Format.speed(Downloads.totalSpeed),
+            if (seeding.isNotEmpty()) "seeding ${seeding.size}" else "")
             .filter { it.isNotEmpty() }.joinToString(" · ")
         val pause = PendingIntent.getService(context, 1, Intent(context, DownloadService::class.java).setAction(DownloadService.ACTION_PAUSE_ALL),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
@@ -134,9 +143,9 @@ object Notifier {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
-            .setProgress(100, if (size > 0) (written * 100 / size).toInt() else 0, size <= 0)
+            .apply { if (!onlySeeding) setProgress(100, if (size > 0) (written * 100 / size).toInt() else 0, size <= 0) }
             .setContentIntent(openApp(context))
-            .addAction(0, tr("Pause all"), pause)
+            .addAction(0, tr(if (onlySeeding) "Stop seeding" else "Pause all"), pause)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
     }

@@ -14,25 +14,31 @@ object NativeTorrent {
     external fun destroy(handle: Long)
 }
 
-/** One engine session. Calls are serialized; [close] saves nothing by itself, so pause and flush first. */
-class TorrentSession(stateDir: File, dht: Boolean = true) : AutoCloseable {
+/**
+ * One engine session. Calls are serialized; [close] saves nothing by itself, so pause and flush first.
+ * [config] holds the engine's start settings (dht, listen, encryption, port_forwarding); state_dir is added here.
+ */
+class TorrentSession(stateDir: File, config: JSONObject = JSONObject()) : AutoCloseable {
     private var handle: Long = 0
 
     init {
         if (!NativeTorrent.available) throw IOException("This build doesn't include the torrent engine.")
         stateDir.mkdirs()
         // The engine refuses paths containing symbolic links, and Android's own app folder (/data/user/0) is one.
-        val config = JSONObject().put("state_dir", stateDir.canonicalPath).put("dht", dht)
-        handle = NativeTorrent.create(config.toString().toByteArray())
+        val full = JSONObject(config.toString()).put("state_dir", stateDir.canonicalPath)
+        handle = NativeTorrent.create(full.toString().toByteArray())
         if (handle == 0L) {
             val why = NativeTorrent.call(0, "{}".toByteArray())?.let { runCatching { JSONObject(String(it)).optString("error") }.getOrNull() }
             throw IOException(why?.ifEmpty { null } ?: "The torrent engine could not start.")
         }
     }
 
-    @Synchronized fun call(request: JSONObject): JSONObject {
+    fun call(request: JSONObject): JSONObject = call(request.toString())
+
+    /** A request already written as JSON text (the IP blocklist is too big to build as JSON objects). */
+    @Synchronized fun call(request: String): JSONObject {
         if (handle == 0L) throw IOException("The torrent session is closed.")
-        val bytes = NativeTorrent.call(handle, request.toString().toByteArray()) ?: throw IOException("No answer from the torrent engine.")
+        val bytes = NativeTorrent.call(handle, request.toByteArray()) ?: throw IOException("No answer from the torrent engine.")
         val result = JSONObject(String(bytes))
         if (!result.optBoolean("ok")) throw IOException(result.optString("error").ifEmpty { "Torrent engine error." })
         return result

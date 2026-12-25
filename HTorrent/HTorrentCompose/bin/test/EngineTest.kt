@@ -202,6 +202,50 @@ class EngineTest {
             assertEquals(TorrentStatus.PAUSED, session.snapshots().single().status)
         }
     }
+    @Test fun `seeding stops at the limit, keeps its time across restarts, and can be started past it`() {
+        val data = randomBytes(40_000)
+        val seedPath = Files.createTempDirectory("htorrent-limit")
+        Files.write(seedPath.resolve("payload.bin"), data)
+        val state = Files.createTempDirectory("htorrent-limit-state")
+        Session(state, enableDiscovery = false).use { session ->
+            val seed = session.addTorrent(torrent(data), seedPath)
+            await { seed.status == TorrentStatus.SEEDING }
+            // Pretend it already seeded for an hour: a one-minute limit stops it on the next tick.
+            seed.restoreSeeded(3_600_000)
+            session.seedMinutes = 1
+            await { seed.status == TorrentStatus.STOPPED }
+            assertTrue(seed.seedLimitReached())
+            seed.ignoreSeedLimit = true
+            seed.start(); await { seed.status == TorrentStatus.SEEDING }
+            Thread.sleep(1500)
+            assertEquals(TorrentStatus.SEEDING, seed.status)
+        }
+        Session(state, enableDiscovery = false).use { restored ->
+            restored.restore(startRunning = false)
+            assertTrue(restored.all().single().seededMillis() >= 3_600_000)
+        }
+    }
+    @Test fun `blocked peers are never connected`() {
+        val data = randomBytes(40_000)
+        val seedPath = Files.createTempDirectory("htorrent-block-seed")
+        Files.write(seedPath.resolve("payload.bin"), data)
+        Session(Files.createTempDirectory("htorrent-block-seeder"), enableDiscovery = false).use { seeder ->
+            val seed = seeder.addTorrent(torrent(data), seedPath)
+            await { seed.status == TorrentStatus.SEEDING }
+            Session(Files.createTempDirectory("htorrent-block-state"), enableDiscovery = false).use { session ->
+                session.blocklist = IpBlocklist.parse("Test:127.0.0.0-127.0.0.255")
+                val leecher = session.addTorrent(torrent(data), Files.createTempDirectory("htorrent-block"))
+                leecher.addPeer(InetSocketAddress("127.0.0.1", seeder.port))
+                Thread.sleep(2500)
+                assertEquals(0, leecher.connections.size)
+                assertEquals(TorrentStatus.DOWNLOADING, leecher.status)
+                // Without the blocklist the same peer works.
+                session.blocklist = IpBlocklist.EMPTY
+                leecher.addPeer(InetSocketAddress("127.0.0.1", seeder.port))
+                await { leecher.status == TorrentStatus.SEEDING }
+            }
+        }
+    }
     @Test fun `private torrents refuse peers from DHT PEX and LAN discovery`() {
         val info = mapOf("name" to "private.bin", "length" to 1, "piece length" to 16384, "pieces" to sha1(byteArrayOf(1)), "private" to 1)
         Session(Files.createTempDirectory("htorrent-private-state"), enableDiscovery = false).use { session ->

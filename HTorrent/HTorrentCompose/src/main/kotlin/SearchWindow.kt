@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.DropdownMenu
@@ -55,6 +57,9 @@ import com.htorrent.search.ProviderResult
 import com.htorrent.search.TorrentDescription
 import com.htorrent.search.TorrentQuery
 import com.htorrent.search.TorrentSearch
+import com.htorrent.search.SearchHttp
+import com.htorrent.search.TorznabSource
+import com.htorrent.search.defaultProviders
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import javax.swing.SwingUtilities
@@ -65,11 +70,30 @@ private val ImdbId = Regex("tt\\d{5,}", RegexOption.IGNORE_CASE)
 private const val SearchHint = "Type a title and press Enter. An IMDb id (e.g. tt0133093) also searches YTS and EZTV by id."
 
 /** Search state lives here, outside the window, so results survive closing and reopening it. Mutated on the Swing EDT only. */
-internal class SearchController(private val onDownload: (String) -> Unit) : AutoCloseable {
-    private val search = TorrentSearch()
+internal class SearchController(
+    private val onDownload: (String) -> Unit,
+    private val indexers: IndexerStore = IndexerStore(java.nio.file.Path.of(System.getProperty("user.home"), ".htorrent", "torznab.properties")),
+) : AutoCloseable {
+    private var search = TorrentSearch(defaultProviders(SearchHttp(), indexers.load()))
     private val resolver = Executors.newSingleThreadExecutor { task -> Thread(task, "htorrent-search-resolve").apply { isDaemon = true } }
-    val providers = search.providers
+    var providers by mutableStateOf(search.providers); private set
     val enabled = mutableStateMapOf<String, Boolean>().apply { providers.forEach { put(it.name, it.enabledByDefault) } }
+    var torznab by mutableStateOf(indexers.load()); private set
+
+    /** The user's Torznab indexers (Jackett, Prowlarr) changed: search with the new list from now on. */
+    fun setIndexers(list: List<TorznabSource>) {
+        runCatching { indexers.save(list) }.onFailure { status = "Could not save the indexers: ${it.message}"; return }
+        pending.forEach { it.cancel(true) }
+        generation++
+        search.close()
+        search = TorrentSearch(defaultProviders(SearchHttp(), list))
+        providers = search.providers
+        torznab = list
+        providers.forEach { enabled.putIfAbsent(it.name, it.enabledByDefault) }
+        enabled.keys.toList().filter { name -> providers.none { it.name == name } }.forEach { enabled.remove(it) }
+        searching = false
+        status = "${list.size} Torznab indexer" + (if (list.size == 1) "" else "s") + " set up"
+    }
     var query by mutableStateOf("")
     var category by mutableStateOf(Category.ALL)
     var selected by mutableStateOf<TorrentDescription?>(null)
@@ -117,14 +141,15 @@ internal class SearchController(private val onDownload: (String) -> Unit) : Auto
     }
 
     fun download(torrent: TorrentDescription) {
-        torrent.magnetUrl?.takeIf { torrent.isResolved }?.let { add(torrent, it); return }
+        torrent.link?.takeIf { torrent.isResolved }?.let { add(torrent, it); return }
         status = "Fetching magnet link for ${torrent.title}..."
+        val current = search
         resolver.execute {
-            val result = runCatching { search.resolve(torrent) }
+            val result = runCatching { current.resolve(torrent) }
             SwingUtilities.invokeLater {
-                val magnet = result.getOrNull()?.magnetUrl
-                if (magnet.isNullOrBlank()) status = "Could not get a magnet link for ${torrent.title}: ${result.exceptionOrNull()?.message ?: "none listed"}"
-                else add(torrent, magnet)
+                val link = result.getOrNull()?.link
+                if (link.isNullOrBlank()) status = "Could not get a magnet link for ${torrent.title}: ${result.exceptionOrNull()?.message ?: "none listed"}"
+                else add(torrent, link)
             }
         }
     }
@@ -151,7 +176,7 @@ private enum class SortColumn(val title: String, val width: Dp?, val comparator:
     SIZE("Size", 90.dp, compareBy { it.size }),
     SEEDS("Seeds", 70.dp, compareBy { it.seeds }),
     PEERS("Peers", 70.dp, compareBy { it.peers }),
-    SOURCE("Source", 90.dp, compareBy(String.CASE_INSENSITIVE_ORDER) { it.provider }),
+    SOURCE("Source", 140.dp, compareBy(String.CASE_INSENSITIVE_ORDER) { it.provider }),
 }
 
 private val searchTextStyle = TextStyle(fontFamily = FontFamily.SansSerif, fontSize = 12.sp, color = TextDark)
@@ -160,7 +185,8 @@ private val searchTextStyle = TextStyle(fontFamily = FontFamily.SansSerif, fontS
 internal fun SearchScreen(controller: SearchController) {
     var sortColumn by remember { mutableStateOf(SortColumn.SEEDS) }
     var descending by remember { mutableStateOf(true) }
-    val rows = controller.results.sortedWith(if (descending) sortColumn.comparator.reversed() else sortColumn.comparator)
+    // The same torrent from several sources shows once, naming them all.
+    val rows = TorrentSearch.merge(controller.results).sortedWith(if (descending) sortColumn.comparator.reversed() else sortColumn.comparator)
     val selected = controller.selected
 
     Column(Modifier.fillMaxSize().background(BackgroundGray)) {
@@ -170,7 +196,7 @@ internal fun SearchScreen(controller: SearchController) {
             CategoryPicker(controller.category) { controller.category = it }
             ToolButton(if (controller.searching) "Searching..." else "Search", onClick = controller::search)
         }
-        Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = 12.dp, end = 12.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("Sources:", style = searchTextStyle)
             controller.providers.forEach { provider ->
                 SourceToggle(
@@ -179,6 +205,7 @@ internal fun SearchScreen(controller: SearchController) {
                     onToggle = { controller.enabled[provider.name] = controller.enabled[provider.name] != true }
                 )
             }
+            ToolButton("Torznab Indexers...", onClick = { showIndexersDialog(controller.torznab)?.let(controller::setIndexers) })
         }
 
         Column(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp).border(BorderStroke(1.dp, BorderGray)).background(Color.White)) {
