@@ -88,6 +88,52 @@ jobs:
           path: HTorrent/HTorrentCompose/build/installer/HTorrent-Setup-${{ needs.version.outputs.value }}.exe
           if-no-files-found: error
 
+  # The native Windows app, in Blood. The runner image has the rest of what Blood needs: Clang, lld-link and the Windows SDK.
+  desktop-native:
+    needs: version
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      # To update Blood, change all three: the ZIP's checksum is in the release's SHA256SUMS.txt.
+      BLOOD_VERSION: '0.0.26'
+      BLOOD_SHA256: 99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb
+      BLOOD_COMMIT: 5e39bf1df33b6f948a10ad29dc8060682bf0233d
+      GITHUB_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install NSIS
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            $nsisDir = "${env:ProgramFiles(x86)}\NSIS"
+            if (-not (Test-Path "$nsisDir\makensis.exe")) { choco install nsis -y --no-progress }
+            Add-Content $env:GITHUB_PATH $nsisDir
+          }
+
+      - name: Install Blood
+        run: |
+          $script = "$env:RUNNER_TEMP\install-blood.ps1"
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/$env:BLOOD_COMMIT/tools/install/install.ps1" -OutFile $script
+          & $script -Version $env:BLOOD_VERSION -ExpectedSha256 $env:BLOOD_SHA256 -NoPathUpdate
+          & "$env:LOCALAPPDATA\Programs\Blood\bin\blood.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'Blood was not installed' }
+
+      - name: Build installer
+        run: ./HTorrent/HTorrentBlood/build.ps1
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-desktop-native
+          path: HTorrent/HTorrentBlood/build/installer/HTorrent-Blood-Setup-${{ needs.version.outputs.value }}.exe
+          if-no-files-found: error
+
   extension:
     needs: version
     runs-on: ubuntu-24.04
@@ -230,7 +276,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [version, desktop, extension, android]
+    needs: [version, desktop, desktop-native, extension, android]
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -251,6 +297,7 @@ jobs:
         working-directory: release
         run: |
           test -s "HTorrent-Setup-$VERSION.exe"
+          test -s "HTorrent-Blood-Setup-$VERSION.exe"
           test -s "HTorrent-Extension-Chrome-$VERSION.zip"
           test -s "HTorrent-Android-$VERSION-debug.apk"
           sha256sum *.exe *.zip *.apk > SHA256SUMS.txt
@@ -271,6 +318,7 @@ jobs:
           name: HTorrent ${{ needs.version.outputs.value }}
           files: |
             release/HTorrent-Setup-${{ needs.version.outputs.value }}.exe
+            release/HTorrent-Blood-Setup-${{ needs.version.outputs.value }}.exe
             release/HTorrent-Extension-Chrome-${{ needs.version.outputs.value }}.zip
             release/HTorrent-Android-${{ needs.version.outputs.value }}-debug.apk
             release/SHA256SUMS.txt

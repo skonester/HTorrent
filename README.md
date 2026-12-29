@@ -16,17 +16,21 @@ Every [release](https://github.com/skonester/HTorrent/releases/latest) has these
 
 | File | What it is |
 | --- | --- |
-| `HTorrent-Setup-<version>.exe` | The Windows app's installer |
+| `HTorrent-Blood-Setup-<version>.exe` | The new native Windows app's installer |
+| `HTorrent-Setup-<version>.exe` | The original Windows app's installer (Kotlin) |
 | `HTorrent-Android-<version>-debug.apk` | The Android app |
 | `HTorrent-Extension-Chrome-<version>.zip` | The browser extension, for use with the Windows app |
-| `SHA256SUMS.txt` | Checksums for the three files above |
+| `SHA256SUMS.txt` | Checksums for the files above |
 
-**Windows:** run the installer.
-- It adds Start menu and optional desktop shortcuts.
-- It can also register HTorrent as an available handler for `.torrent` files and magnet links. Windows keeps your current defaults; to open those links in HTorrent, choose it in **Default apps**.
-- Torrents opened from Explorer or the browser go to the running HTorrent window.
-- To remove HTorrent, use **Settings → Apps**.
-- A new native version of the Windows app, written in [Blood](https://blood-lang.org), needs no Java and starts faster. It isn't in the releases yet, but you can [build it yourself](#windows-app-native). It has the same windows and keeps your torrents and settings.
+**Windows:** run one of the two installers. Both apps have the same windows and use the same torrents and settings, and installing one replaces the other.
+- **The native app** (from version 2.0.1) is written in [Blood](https://blood-lang.org). It needs no Java and starts faster.
+- **The original app** is written in Kotlin and comes with its own Java runtime. Use it if the native app won't run on your PC.
+
+Either installer:
+- Adds Start menu and optional desktop shortcuts.
+- Can register HTorrent as an available handler for `.torrent` files and magnet links. Windows keeps your current defaults; to open those links in HTorrent, choose it in **Default apps**.
+
+Torrents opened from Explorer or the browser go to the running HTorrent window. To remove HTorrent, use **Settings → Apps**.
 
 **Android:** open the APK on your phone, and allow installs from that app when Android asks.
 - It is a debug build, and it includes the torrent engine.
@@ -39,7 +43,7 @@ Every [release](https://github.com/skonester/HTorrent/releases/latest) has these
 4. Start HTorrent once after installing it. The Windows app registers itself with your browsers each time it starts.
 
 **Requirements:**
-- **Windows:** 64-bit Windows 10 or 11. HTorrentPlayer uses the Microsoft Edge WebView2 Runtime, which comes with Windows 11 and most up-to-date Windows 10 PCs. If the player reports that it is missing, install it from [Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/).
+- **Windows:** 64-bit Windows 10 or 11. The native app also needs a processor with AVX2, which most PCs made since about 2015 have. HTorrentPlayer uses the Microsoft Edge WebView2 Runtime, which comes with Windows 11 and most up-to-date Windows 10 PCs. If the player reports that it is missing, install it from [Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/).
 - **Android:** Android 10 or later. Torrents need an ARM processor (64- or 32-bit), which almost every phone has.
 - **Extension:** Chrome 116 or later, or another Chromium browser (Edge, Brave, Vivaldi), and the Windows app.
 
@@ -107,7 +111,20 @@ Player controls:
 
 The player closes when HTorrent closes. If it can't start, the stream opens in your web browser instead.
 
-What plays depends on the formats WebView2 supports. MP4 (H.264/AAC) and WebM work best. For other formats, the player shows **FORMAT NOT SUPPORTED**.
+#### Supported formats
+
+HTorrentPlayer plays what Microsoft Edge WebView2 can play. What's inside a file matters more than its extension, so one MKV can play while another doesn't.
+
+| | Plays | Depends on the file or PC | Doesn't play |
+| --- | --- | --- | --- |
+| **Files** | MP4, M4V, WebM, MP3, M4A, AAC, FLAC, OGG, Opus, WAV | MKV, MOV | AVI, WMV, TS, MPG |
+| **Video** | H.264, VP8, VP9, AV1 | H.265 (HEVC) | XviD, DivX, MPEG-2, VC-1 |
+| **Audio** | AAC, MP3, Opus, Vorbis, FLAC | AC3, E-AC3 (Dolby Digital) | DTS, TrueHD |
+
+- **H.265** needs a graphics card that can decode it, and may need Microsoft's **HEVC Video Extensions** from the Microsoft Store.
+- **No sound?** The video can still play when only its audio isn't supported.
+- **FORMAT NOT SUPPORTED** means WebView2 can't play the file. HTorrent still downloads it normally, so you can open the finished file in another player.
+- **MP4 with H.264 video and AAC audio** is the safest choice for streaming.
 
 ### Where things are stored
 
@@ -171,7 +188,7 @@ Android limits what apps can do in the background. See [android/README.md](andro
 
 ### Windows app (native)
 
-This is the new version, in `HTorrent/HTorrentBlood`. You need [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), the [.NET 10 SDK](https://dotnet.microsoft.com/download) for HTorrentPlayer, and [NSIS 3](https://nsis.sourceforge.io/) with `makensis` on your `PATH`. The script looks for Blood in `%LOCALAPPDATA%\Programs\Blood`; if yours is elsewhere, set the `BLOOD` environment variable to the path of `blood.exe`. From the repository root:
+This is in `HTorrent/HTorrentBlood`. You need [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), the [.NET 10 SDK](https://dotnet.microsoft.com/download) for HTorrentPlayer, and [NSIS 3](https://nsis.sourceforge.io/) with `makensis` on your `PATH`. The script looks for Blood in `%LOCALAPPDATA%\Programs\Blood`; if yours is elsewhere, set the `BLOOD` environment variable to the path of `blood.exe`. From the repository root:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File HTorrent/HTorrentBlood/build.ps1
@@ -183,7 +200,7 @@ To run the tests, run `blood test` in `HTorrent/HTorrentBlood`.
 
 ### Windows app (Kotlin)
 
-This is the version in the releases. You need [JDK 21](https://adoptium.net/), the [.NET 10 SDK](https://dotnet.microsoft.com/download) and [NSIS 3](https://nsis.sourceforge.io/), with `makensis` on your `PATH`. From `HTorrent/HTorrentCompose`:
+This is in `HTorrent/HTorrentCompose`. You need [JDK 21](https://adoptium.net/), the [.NET 10 SDK](https://dotnet.microsoft.com/download) and [NSIS 3](https://nsis.sourceforge.io/), with `makensis` on your `PATH`. From `HTorrent/HTorrentCompose`:
 
 ```powershell
 ./gradlew.bat test              # run the tests
@@ -234,9 +251,9 @@ python3 scripts/build-extension.py   # build/extension-chrome and build/HTorrent
 
 ### Releases
 
-The *Build and release* workflow (`.github/workflows/release.yml`) builds and tests all three parts on GitHub Actions. For Windows, it builds the Kotlin version.
+The *Build and release* workflow (`.github/workflows/release.yml`) builds all the parts on GitHub Actions, including both Windows apps, and runs the tests for the Kotlin app, the Android app and the extension. For the native app, it installs the Blood version pinned in the workflow.
 
-- **Pushes to `main`:** a build starts when a push changes `VERSION`, app sources, build scripts or workflows. Once every build succeeds, the workflow publishes the installer, the APK, the extension ZIP and `SHA256SUMS.txt` to the `v<version>` release. If that release already exists, its files are replaced and its tag moves to the new commit.
+- **Pushes to `main`:** a build starts when a push changes `VERSION`, app sources, build scripts or workflows. Once every build succeeds, the workflow publishes both Windows installers, the APK, the extension ZIP and `SHA256SUMS.txt` to the `v<version>` release. If that release already exists, its files are replaced and its tag moves to the new commit.
 - **Version tags:** pushing a `v<version>` tag does the same. A tag that doesn't match `VERSION` fails before anything is built.
 - **Manual runs:** runs on `main` or a version tag publish a release. Runs on other branches only upload the build artifacts.
 

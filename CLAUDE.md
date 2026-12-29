@@ -17,7 +17,7 @@ The user-facing description is in `README.md`, and Android specifics are in `and
 | `.../src/main/kotlin` | UI and app logic: `Main.kt`, `SearchWindow.kt`, `SettingsDialog.kt` (Swing tabs General/Torrents), `Indexers.kt` (Torznab list), `AppSettings.kt`, `TorrentEngine.kt` (bridge UI ↔ engine), `HttpApi`, `InstanceBridge.kt` |
 | `.../com/htorrent/engine` | The desktop's **own pure-Kotlin torrent engine**, adapted from rqbit: `Session`, `ManagedTorrent`, `Trackers`, `Dht`, `PeerConnection`, `LocalDiscovery`/UPnP, `IpBlocklist` |
 | `.../com/htorrent/search` | Search: `TorrentSearch.kt` (java.net.http), `Sources.kt` (Internet Archive and Torznab) |
-| `HTorrent/HTorrentBlood` | Native replacement for the desktop app, in Blood 0.0.26 (no Java). Work in progress on the `blood-desktop` branch; CI still releases the Compose app. It uses the same `%APPDATA%\HTorrent` files. It reuses the Compose folder's player, NSIS script and notices. Its torrent engine (`src/engine.blood`, `peers.blood`, `dht.blood`) is adapted from bloodtorrent (MIT; see `BLOODTORRENT-NOTICE.md`), with IPv6, chosen files, limits and the blocklist added. |
+| `HTorrent/HTorrentBlood` | Native replacement for the desktop app, in Blood 0.0.26 (no Java). CI releases it next to the Compose app, as `HTorrent-Blood-Setup-<version>.exe`. It uses the same `%APPDATA%\HTorrent` files. It reuses the Compose folder's player, NSIS script and notices. Its torrent engine (`src/engine.blood`, `peers.blood`, `dht.blood`) is adapted from bloodtorrent (MIT; see `BLOODTORRENT-NOTICE.md`), with IPv6, chosen files, limits and the blocklist added. |
 | `HTorrent/HTorrentCompose/launcher` | .NET 10 `HTorrent.exe` stub that starts the jpackage runtime. It also acts as the Chrome native-messaging host (`NativeHost.cs`). The extension's "Connected to HTorrent x.y.z" comes from this assembly's version. |
 | `HTorrent/HTorrentCompose/player` | HTorrentPlayer, an F# app (net10.0) built on InfiniFrame/WebView2 |
 | `HTorrent/HTorrentCompose/installer` | NSIS script |
@@ -89,12 +89,13 @@ Gotchas:
 
 ## CI (`release.yml`)
 
-There are five jobs: version, desktop, extension, android and release.
+There are six jobs: version, desktop (Kotlin), desktop-native (Blood), extension, android and release.
 
 - **Trigger:** a push to `main` (on the listed paths) or a `v*` tag.
 - **On `main`:** the release job force-moves the tag `v$VERSION` and publishes the GitHub release.
 - **Asset names the release checks for:**
   - `HTorrent-Setup-$VERSION.exe`
+  - `HTorrent-Blood-Setup-$VERSION.exe`
   - `HTorrent-Extension-Chrome-$VERSION.zip`
   - `HTorrent-Android-$VERSION-debug.apk`
 - **The Android job checks:**
@@ -103,6 +104,7 @@ There are five jobs: version, desktop, extension, android and release.
   - `versionName='$VERSION-debug'`,
   - the license assets `NOTICES.txt`, `MIT-Nexonic.txt` and `Torrent-engine-NOTICES.txt` (generated).
 - **Native cache:** it is keyed on `native/src/**` and related files, so editing `engine.cpp` changes the key. The restore key usually brings back the libtorrent, Boost and OpenSSL builds. A full cold rebuild takes up to about 2 hours, within the 150-minute timeout.
+- **Blood in CI:** the desktop-native job installs the release pinned by `BLOOD_VERSION`, `BLOOD_SHA256` and `BLOOD_COMMIT`, then runs `build.ps1`. Change all three together with `package.lock`. It only builds; it doesn't run `blood test`.
 - **Desktop tests** must not need the internet. They use local sockets only.
 
 ## Data locations (desktop)
