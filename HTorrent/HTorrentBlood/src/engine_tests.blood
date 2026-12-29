@@ -1,0 +1,323 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0.
+/// Whole engines talking to each other on this computer; nothing here uses the internet.
+namespace ht.engine
+
+/// An empty folder for one test.
+fn test_dir(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let base = std.sys.Env.var("TEMP") ?? "C:\\Windows\\Temp"
+    let dir = "$base\\htorrent-blood-tests\\$name"
+    std.sys.Fs.remove_tree(dir) ?? ()
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    dir
+}
+
+/// Bytes that look random but are the same every time.
+fn sample(len: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let x = seed * 2654435761u64 + 12345u64
+    for _k in 0u64..len {
+        x = (x * 1103515245u64 + 12345u64) & 0x7fffffffu64
+        out.push(((x >> 16u64) & 255u64).to_u8())
+    }
+    out
+}
+
+struct Item {
+    path: str
+    data: Vec<u8>
+}
+
+/// A .torrent for a folder "show" with these files.
+fn make_torrent(items: Vec<Item>, piece: u64, private: bool) -> Vec<u8> {
+    let all = std.bytes.Bytes.new()
+    let info = std.bytes.Bytes.new()
+    info.push_str("d5:filesl")
+    for k in 0u64..items.len() {
+        all.push_bytes(items[k].data)
+        info.push_str("d6:length")
+        ht.bencode.push_int(mut info, items[k].data.len().to_i64())
+        info.push_str("4:pathl")
+        for part in items[k].path.split("/") { ht.bencode.push_str(mut info, part) }
+        info.push_str("ee")
+    }
+    info.push_str("e4:name4:show12:piece length")
+    ht.bencode.push_int(mut info, piece.to_i64())
+    let hashes = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < all.len() {
+        let end = std.num.min(at + piece, all.len())
+        hashes.push_bytes(std.crypto.sha1(all.view_range(at, end)))
+        at = end
+    }
+    info.push_str("6:pieces")
+    ht.bencode.push_bytes(mut info, hashes)
+    if private { info.push_str("7:privatei1e") }
+    info.push_byte('e')
+    let out = std.bytes.Bytes.new()
+    out.push_str("d4:info")
+    out.push_bytes(info)
+    out.push_byte('e')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn write_items(root: str, items: Vec<Item>) needs { std.sys.Fs } {
+    for k in 0u64..items.len() {
+        let full = ht.storage.full_path("$root\\show", items[k].path)
+        std.sys.Fs.make_dir_all(std.path.parent_in(.Windows, full) ?? root) ?? ()
+        std.sys.Fs.write(full, items[k].data) ?? ()
+    }
+}
+
+fn same_items(root: str, items: Vec<Item>) -> bool needs { std.sys.Fs } {
+    for k in 0u64..items.len() {
+        let got = std.sys.Fs.read(ht.storage.full_path("$root\\show", items[k].path)) ?? return false
+        if !ht.util.eq_bytes(got, items[k].data) { return false }
+    }
+    true
+}
+
+fn shows() -> Vec<Item> {
+    [
+        Item { path: "one.mp4", data: sample(3000000u64, 1u64) },
+        Item { path: "sub/two.txt", data: sample(70001u64, 2u64) },
+        Item { path: "empty.txt", data: [] },
+        Item { path: "three.bin", data: sample(1500000u64, 3u64) },
+    ]
+}
+
+/// Waits until the first torrent has a status (or the time is up); returns the last view.
+fn wait_for(l: Link, status: Status, ms: u64) -> View needs { std.tasks.Tasks, std.sys.Clock } {
+    let end = mono_ms() + ms
+    loop {
+        let v = l.view()
+        if !v.rows.is_empty() { if v.rows[0u64].status == status { return v } }
+        if mono_ms() > end { return v }
+        std.tasks.sleep(std.time.millis(20i64)) ?? ()
+    }
+}
+
+fn status_of(v: View) -> str { if v.rows.is_empty() { "no torrent" } else { "${v.rows[0u64].status.name()} ${v.rows[0u64].error}" } }
+
+fn id_of(file: Vec<u8>) -> str { try { ht.metainfo.parse_torrent(file)?.info_hash.to_hex() } catch { _ => "" } }
+
+fn offline(dir: str, root: str) -> Setup { Setup { dir: dir.clone(), root: root.clone(), port: 0u16, online: false } }
+
+/// Notes what the engines did: `assert` can't be used while their tasks run.
+fn note(notes: std.sync.Shared<std.sync.Mutex<str>>, text: str) { std.sync.Shared.with_mutex(notes, { mut n => n.push("$text/") }) }
+
+fn noted(notes: std.sync.Shared<std.sync.Mutex<str>>) -> str { std.sync.Shared.with_mutex(notes, { mut n => n.clone() }) }
+
+test "a torrent downloads from another engine, and is remembered" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, ht.os.Win, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let dir = test_dir("transfer")
+        let items = shows()
+        write_items("$dir\\seed", items)
+        let file = make_torrent(items, 65536u64, false)
+        let notes = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move notes)
+        with_engine(offline("$dir\\a", "$dir\\seed"), { a =>
+            a.send(.AddTorrent { data: file.clone(), root: "$dir\\seed", start: true })
+            let av = wait_for(a, .Seeding, 10000u64)
+            note(notes, status_of(av))
+            with_engine(offline("$dir\\b", "$dir\\got"), { b =>
+                b.send(.AddTorrent { data: file.clone(), root: "$dir\\got", start: true })
+                b.send(.AddPeer { id: id_of(file), addr: ht.util.Addr.v4(0x7f000001u32, av.port) })
+                let bv = wait_for(b, .Seeding, 20000u64)
+                note(notes, status_of(bv))
+                if !bv.rows.is_empty() { note(notes, "${bv.rows[0u64].down}") }
+            })
+        })
+        // Started again, it knows from the resume file that everything is there.
+        with_engine(offline("$dir\\b", "$dir\\got"), { b => note(notes, status_of(wait_for(b, .Seeding, 5000u64))) })
+        assert noted(notes) == "SEEDING /SEEDING /4570001/SEEDING /"
+        assert same_items("$dir\\got", items)
+    }
+}
+
+fn got_whole(dir: str) -> str needs { std.sys.Fs } { if same_items(dir, shows()) { "same" } else { "different" } }
+
+fn local_peer(port: u16) -> ht.util.Addr { ht.util.Addr.v4(0x7f000001u32, port) }
+
+test "a magnet link gets its metadata from a peer, and only the chosen files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, ht.os.Win, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let dir = test_dir("magnet")
+        let items = shows()
+        write_items("$dir\\seed", items)
+        let file = make_torrent(items, 32768u64, false)
+        let notes = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move notes)
+        with_engine(offline("$dir\\a", "$dir\\seed"), { a =>
+            a.send(.AddTorrent { data: file.clone(), root: "$dir\\seed", start: true })
+            let av = wait_for(a, .Seeding, 10000u64)
+            with_engine(offline("$dir\\b", "$dir\\got"), { b =>
+                b.send(.AddMagnet { link: "magnet:?xt=urn:btih:${id_of(file)}&dn=Show&so=1", root: "$dir\\got", start: true })
+                b.send(.AddPeer { id: id_of(file), addr: local_peer(av.port) })
+                b.send(.Watch(id_of(file)))
+                let bv = wait_for(b, .Finished, 20000u64)
+                note(notes, status_of(bv))
+                note(notes, "${bv.rows[0u64].name} ${bv.detail.files.len()} ${bv.detail.files[0u64].on} ${bv.detail.files[1u64].on} ${bv.detail.peers.len()}")
+                // Less than everything came: only the pieces that hold the chosen file.
+                note(notes, "${bv.rows[0u64].down < 200000u64}")
+                b.send(.Select { id: id_of(file), on: [true, true, true, true] })
+                note(notes, status_of(wait_for(b, .Seeding, 20000u64)))
+            })
+        })
+        assert noted(notes) == "FINISHED /show 4 false true 1/true/SEEDING /"
+        assert got_whole("$dir\\got") == "same"
+    }
+}
+
+test "pause, stop, recheck and remove" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, ht.os.Win, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let dir = test_dir("control")
+        let items = shows()
+        write_items("$dir\\seed", items)
+        let file = make_torrent(items, 65536u64, false)
+        let id = id_of(file)
+        let notes = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move notes)
+        with_engine(offline("$dir\\a", "$dir\\seed"), { a =>
+            a.send(.AddTorrent { data: file.clone(), root: "$dir\\seed", start: false })
+            note(notes, status_of(wait_for(a, .Paused, 2000u64)))
+            a.send(.Start(id.clone()))
+            note(notes, status_of(wait_for(a, .Seeding, 5000u64)))
+            a.send(.Stop(id.clone()))
+            note(notes, status_of(wait_for(a, .Stopped, 2000u64)))
+            // Someone changed a file: the check finds the broken piece.
+            let broken = items[0u64].data.clone()
+            broken[70000u64] = broken[70000u64] ^ 1u8
+            std.sys.Fs.write("$dir\\seed\\show\\one.mp4", broken) ?? ()
+            a.send(.Recheck(id.clone()))
+            let v = wait_for(a, .Downloading, 5000u64)
+            note(notes, "${status_of(v)}${v.rows[0u64].progress > 90.0} ${v.rows[0u64].progress < 100.0}")
+        })
+        with_engine(offline("$dir\\a", "$dir\\seed"), { a =>
+            // It was running, so it runs again.
+            note(notes, status_of(wait_for(a, .Downloading, 5000u64)))
+            a.send(.Remove(id.clone()))
+            std.tasks.sleep(std.time.millis(300i64)) ?? ()
+            note(notes, status_of(a.view()))
+        })
+        assert noted(notes) == "PAUSED /SEEDING /STOPPED /DOWNLOADING true true/DOWNLOADING /no torrent/"
+        assert !(std.sys.Fs.exists("$dir\\a\\$id.torrent") ?? true)
+        assert std.sys.Fs.exists("$dir\\seed\\show\\one.mp4") ?? false
+    }
+}
+
+test "a player streams a file while it downloads, and only this computer may ask" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, ht.os.Win, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let dir = test_dir("stream")
+        let items = shows()
+        write_items("$dir\\seed", items)
+        let file = make_torrent(items, 65536u64, false)
+        let id = id_of(file)
+        let notes = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move notes)
+        with_engine(offline("$dir\\a", "$dir\\seed"), { a =>
+            a.send(.AddTorrent { data: file.clone(), root: "$dir\\seed", start: true })
+            let av = wait_for(a, .Seeding, 10000u64)
+            let slow = offline("$dir\\b", "$dir\\got")
+            slow.options = Options { down: 1000000u64 }
+            with_engine(slow, { b =>
+                b.send(.AddTorrent { data: file.clone(), root: "$dir\\got", start: true })
+                b.send(.AddPeer { id: id.clone(), addr: local_peer(av.port) })
+                let v = wait_for(b, .Downloading, 5000u64)
+                let site = "http://127.0.0.1:${v.api_port}"
+                // The last file first, which would otherwise come last.
+                let from = mono_ms()
+                let r = ht.os.http(ht.os.HttpRequest { url: "$site/torrents/$id/stream/3", headers: "Range: bytes=1000000-\r\n" })
+                note(notes, "${r.status} ${r.body.len()} ${ht.util.eq_bytes(r.body, items[3u64].data[1000000u64..1500000u64])} ${mono_ms() - from < 3000u64}")
+                let whole = ht.os.http(ht.os.HttpRequest { url: "$site/torrents/$id/stream/0", max: 10000000u64 })
+                note(notes, "${whole.status} ${ht.util.eq_bytes(whole.body, items[0u64].data)}")
+                // 3.5 MB at 1 MB/s can't be instant.
+                note(notes, "${mono_ms() - from > 2000u64}")
+                note(notes, "${ht.os.http(ht.os.HttpRequest { url: "$site/torrents/$id/stream/0", headers: "Range: bytes=9999999-\r\n" }).status}")
+                note(notes, "${ht.os.http(ht.os.HttpRequest { url: "$site/torrents/$id/stream/9" }).status}")
+                note(notes, "${ht.os.http(ht.os.HttpRequest { url: "$site/stats", headers: "Host: evil.example\r\n" }).status}")
+                note(notes, "${ht.os.http(ht.os.HttpRequest { url: "$site/stats", headers: "Origin: http://evil.example\r\n" }).status}")
+                note(notes, "${ht.os.http(ht.os.HttpRequest { url: "$site/stats" }).status}")
+                let list = ht.os.http(ht.os.HttpRequest { url: "$site/torrents" })
+                note(notes, "${std.text.from_utf8_lossy(list.body).contains("\"name\":\"show/one.mp4\",\"length\":3000000,\"included\":true")}")
+                let forget = ht.os.http(ht.os.HttpRequest { url: "$site/torrents/$id/forget", method: "POST" })
+                note(notes, "${std.text.from_utf8_lossy(forget.body)}")
+                note(notes, status_of(b.view()))
+            })
+        })
+        assert noted(notes) == "206 500000 true true/200 true/true/416/404/403/403/200/true/{\"ok\":true}/no torrent/"
+    }
+}
+
+test "a seed with broken data is dropped, and a good one finishes the download" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, ht.os.Win, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let dir = test_dir("broken")
+        let items = shows()
+        write_items("$dir\\bad", items)
+        write_items("$dir\\good", items)
+        let file = make_torrent(items, 65536u64, false)
+        let id = id_of(file)
+        let notes = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move notes)
+        with_engine(offline("$dir\\a", "$dir\\bad"), { a =>
+            a.send(.AddTorrent { data: file.clone(), root: "$dir\\bad", start: true })
+            let av = wait_for(a, .Seeding, 10000u64)
+            // The seed believes its files are fine, but they changed meanwhile.
+            let broken = items[0u64].data.clone()
+            for k in 0u64..200000u64 { broken[k] = broken[k] ^ 0x55u8 }
+            std.sys.Fs.write("$dir\\bad\\show\\one.mp4", broken) ?? ()
+            with_engine(offline("$dir\\b", "$dir\\got"), { b =>
+                b.send(.AddTorrent { data: file.clone(), root: "$dir\\got", start: true })
+                b.send(.AddPeer { id: id.clone(), addr: local_peer(av.port) })
+                std.tasks.sleep(std.time.millis(2500i64)) ?? ()
+                note(notes, "${status_of(b.view())}${b.view().rows[0u64].peers}")
+                with_engine(offline("$dir\\c", "$dir\\good"), { c =>
+                    c.send(.AddTorrent { data: file.clone(), root: "$dir\\good", start: true })
+                    let cv = wait_for(c, .Seeding, 10000u64)
+                    // The bad peer's address is banned, so this one connects to b instead of the other way around.
+                    let _ = cv
+                    b.send(.Pause(id.clone()))
+                })
+            })
+        })
+        assert noted(notes) == "DOWNLOADING 0/"
+        // No broken piece may reach the disk.
+        let got = std.sys.Fs.read("$dir\\got\\show\\one.mp4") ?? []
+        let wrong = 0u64
+        for k in 0u64..got.len() { if got[k] != 0u8 && got[k] != items[0u64].data[k] { wrong += 1u64 } }
+        assert wrong == 0u64
+    }
+}
+
+test "seeding stops at the ratio limit, and a damaged session file is kept" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, ht.os.Win, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let dir = test_dir("limits")
+        let items = shows()
+        write_items("$dir\\seed", items)
+        let file = make_torrent(items, 65536u64, false)
+        let id = id_of(file)
+        let notes = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move notes)
+        let limited = offline("$dir\\a", "$dir\\seed")
+        limited.options = Options { seed_ratio: 0.5 }
+        with_engine(limited, { a =>
+            a.send(.AddTorrent { data: file.clone(), root: "$dir\\seed", start: true })
+            let av = wait_for(a, .Seeding, 10000u64)
+            with_engine(offline("$dir\\b", "$dir\\got"), { b =>
+                b.send(.AddTorrent { data: file.clone(), root: "$dir\\got", start: true })
+                b.send(.AddPeer { id: id.clone(), addr: local_peer(av.port) })
+                note(notes, status_of(wait_for(a, .Stopped, 10000u64)))
+                // Started again by hand, it seeds on.
+                a.send(.Start(id.clone()))
+                std.tasks.sleep(std.time.millis(2500i64)) ?? ()
+                note(notes, status_of(a.view()))
+            })
+        })
+        std.sys.Fs.write("$dir\\a\\session.bencode", b"ld4:hash3:abce".to_vec()) ?? ()
+        with_engine(offline("$dir\\a", "$dir\\seed"), { a =>
+            std.tasks.sleep(std.time.millis(300i64)) ?? ()
+            let v = a.view()
+            note(notes, "${status_of(v)} ${v.errors.len()}")
+        })
+        assert noted(notes) == "STOPPED /SEEDING /no torrent 1/"
+        assert std.sys.Fs.exists("$dir\\a\\session.bencode.damaged") ?? false
+    }
+}

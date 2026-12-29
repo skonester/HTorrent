@@ -1,0 +1,529 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0. Follows HTorrent's Kotlin HttpApi.kt, which adapted rqbit's HTTP
+// handlers and streaming (Copyright 2021 Igor Katson, Apache-2.0; see RQBIT-NOTICE.md).
+/// The HTTP API on 127.0.0.1: the player streams files from it while they download.
+namespace ht.engine
+
+const MAX_BODY: u64 = 33554432u64
+/// How far ahead of the player pieces are fetched first.
+const READ_AHEAD: u64 = 33554432u64
+
+struct Conn {
+    alive: bool
+    id: u64
+    fd: i32
+    inbox: std.bytes.Bytes
+    outbox: std.bytes.Bytes
+    want_write: bool
+    /// Close once everything is sent.
+    closing: bool
+    since: u64
+    /// The torrent being streamed; 0 for none.
+    torrent: u64
+    head: str
+    /// Where the answer is in the torrent: next byte, end of the asked range, end of the file.
+    at: u64
+    end: u64
+    file_end: u64
+    waiting: u64
+}
+
+struct Request {
+    method: str
+    path: str
+    query: str
+    host: str
+    origin: str
+    range: str
+    body: Vec<u8>
+}
+
+fn Conn.token(c: Conn, slot: u64) -> u64 { CONNS | ((c.id & 0xffffffffu64) << 16u64) | slot }
+
+fn Engine.accept_conns(mut e: Engine, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    for _n in 0u64..16u64 {
+        let fd = ht.net.accept(e.api)
+        if fd < 0i32 { return }
+        ht.net.no_delay(fd)
+        let slot = e.conns.len()
+        for k in 0u64..e.conns.len() { if !e.conns[k].alive { slot = k; break } }
+        if slot >= 64u64 {
+            ht.net.close(fd)
+            continue
+        }
+        let c = Conn {
+            alive: true, id: e.id(), fd, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), want_write: false, closing: false,
+            since: now, torrent: 0u64, head: "", at: 0u64, end: 0u64, file_end: 0u64, waiting: now,
+        }
+        e.fresh.push((fd, c.token(slot)))
+        if slot == e.conns.len() { e.conns.push(move c) } else { e.conns[slot] = move c }
+    }
+}
+
+fn Engine.close_conn(mut e: Engine, c: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    if !e.conns[c].alive { return }
+    let fd = e.conns[c].fd
+    let waiting = e.fresh.len()
+    e.fresh.retain({ f => f.0 != fd })
+    if e.fresh.len() < waiting { ht.net.close(fd) } else { e.dead.push(fd) }
+    e.conns[c].alive = false
+    e.conns[c].fd = -1i32
+    e.conns[c].torrent = 0u64
+    e.conns[c].inbox = std.bytes.Bytes.new()
+    e.conns[c].outbox = std.bytes.Bytes.new()
+}
+
+fn Engine.conn_event(mut e: Engine, token: u64, readable: bool, failed: bool, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let c = token & 0xffffu64
+    if c >= e.conns.len() || !e.conns[c].alive || e.conns[c].token(c) != token || (!readable && !failed) { return }
+    let fd = e.conns[c].fd
+    let alive = ht.net.fill(fd, mut e.conns[c].inbox, 1048576u64)
+    if !alive && (e.conns[c].torrent != 0u64 || !e.conns[c].closing) {
+        e.close_conn(c)
+        return
+    }
+    if e.conns[c].closing || e.conns[c].torrent != 0u64 {
+        e.conns[c].inbox.clear()
+        return
+    }
+    let inbox = std.mem.replace(mut e.conns[c].inbox, std.bytes.Bytes.new())
+    let parsed: Option<Request> = .None
+    let more = false
+    match parse_request(inbox) {
+        .Ready(r) => parsed = .Some(r)
+        .More => more = true
+        .Bad(status, why) => e.reply(c, status, "{\"error\":\"$why\"}")
+    }
+    if more {
+        e.conns[c].inbox = move inbox
+        return
+    }
+    if parsed is .Some(r) { e.answer(c, r, now) }
+}
+
+enum Parsed {
+    Ready(Request)
+    More
+    Bad(u64, str)
+}
+
+priv fn parse_request(data: std.bytes.Bytes) -> Parsed {
+    let raw = data.view_of()
+    let head = 0u64
+    let limit = std.num.min(raw.len(), 65536u64)
+    for k in 0u64..ht.util.sat_sub(limit, 3u64) {
+        if raw[k] == '\r' && raw[k + 1u64] == '\n' && raw[k + 2u64] == '\r' && raw[k + 3u64] == '\n' { head = k + 4u64; break }
+    }
+    if head == 0u64 { return if raw.len() >= 65536u64 { .Bad(431u64, "The request is too long") } else { .More } }
+    let rows = ht.util.lines(std.text.from_utf8_lossy(raw[0u64..(head - 4u64)]))
+    let first = ht.util.words(rows[0u64])
+    if first.len() != 3u64 { return .Bad(400u64, "Bad request") }
+    let r = Request { method: first[0u64].clone(), path: first[1u64].clone(), query: "", host: "", origin: "", range: "", body: [] }
+    let length = 0u64
+    for k in 1u64..rows.len() {
+        let colon = rows[k].find(":") ?? continue
+        let key = ht.util.ascii_lower(rows[k][0u64..colon])
+        let value = rows[k][(colon + 1u64)..rows[k].len()].trim().clone()
+        if key == "host" { r.host = value }
+        else if key == "origin" { r.origin = value }
+        else if key == "range" { r.range = value }
+        else if key == "content-length" { length = std.num.parse_u64(value) ?? return .Bad(400u64, "Bad request") }
+        else if key == "transfer-encoding" { return .Bad(411u64, "A length is required") }
+    }
+    if length > MAX_BODY { return .Bad(413u64, "The request is too large") }
+    if raw.len() < head + length { return .More }
+    r.body = raw[head..(head + length)].to_vec()
+    if ht.util.find(r.path, "?") is .Some(q) {
+        r.query = r.path[(q + 1u64)..r.path.len()].clone()
+        r.path = r.path[0u64..q].clone()
+    }
+    .Ready(r)
+}
+
+priv fn reason(status: u64) -> str {
+    match status {
+        200u64 => "OK"
+        206u64 => "Partial Content"
+        400u64 => "Bad Request"
+        403u64 => "Forbidden"
+        404u64 => "Not Found"
+        405u64 => "Method Not Allowed"
+        416u64 => "Range Not Satisfiable"
+        _ => "Error"
+    }
+}
+
+priv fn head_of(status: u64, kind: str, len: u64, more: str) -> str {
+    "HTTP/1.1 $status ${reason(status)}\r\nContent-Type: $kind\r\nContent-Length: $len\r\n${more}Connection: close\r\n\r\n"
+}
+
+fn Engine.reply(mut e: Engine, c: u64, status: u64, json: str) {
+    e.conns[c].outbox.push_str(head_of(status, "application/json; charset=utf-8", json.len(), ""))
+    e.conns[c].outbox.push_str(json)
+    e.conns[c].closing = true
+}
+
+fn Engine.reply_error(mut e: Engine, c: u64, status: u64, message: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"error\":")
+    ht.util.push_json_str(mut b, message)
+    b.push_byte('}')
+    e.reply(c, status, std.bytes.Bytes.into_str_lossy(move b))
+}
+
+fn Engine.reply_bytes(mut e: Engine, c: u64, kind: str, data: [u8], head_only: bool) {
+    e.conns[c].outbox.push_str(head_of(200u64, kind, data.len(), ""))
+    if !head_only { e.conns[c].outbox.push_bytes(data) }
+    e.conns[c].closing = true
+}
+
+/// Web pages must not reach this: only requests addressed to this computer, and from its own pages, count.
+fn Engine.is_local(e: Engine, r: Request) -> bool {
+    let p = e.api_port
+    if r.host != "127.0.0.1:$p" && r.host != "localhost:$p" { return false }
+    r.origin.is_empty() || r.origin == "http://127.0.0.1:$p" || r.origin == "http://localhost:$p"
+}
+
+fn Engine.answer(mut e: Engine, c: u64, r: Request, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    if !e.is_local(r) {
+        e.reply_error(c, 403u64, "Local requests only")
+        return
+    }
+    let parts: Vec<str> = []
+    for p in r.path.split("/") { if !p.is_empty() { parts.push(p.clone()) } }
+    let get = r.method == "GET"
+    let n = parts.len()
+    if n == 0u64 && get {
+        e.reply(c, 200u64, "{\"server\":\"HTorrent\",\"torrents\":\"/torrents\",\"dht\":\"/dht/stats\"}")
+        return
+    }
+    if n == 2u64 && parts[0u64] == "dht" && parts[1u64] == "stats" && get {
+        e.reply(c, 200u64, "{\"routing_table_size\":${e.dht.node_count()},\"port\":${e.dht.port}}")
+        return
+    }
+    if n == 1u64 && parts[0u64] == "stats" && get {
+        let (down, up, peers) = (0u64, 0u64, 0u64)
+        for i in 0u64..e.torrents.len() {
+            down += e.torrents[i].down
+            up += e.torrents[i].up
+            peers += e.row(i, now).peers
+        }
+        e.reply(c, 200u64, "{\"downloaded_bytes\":$down,\"uploaded_bytes\":$up,\"live_peers\":$peers}")
+        return
+    }
+    if n == 1u64 && parts[0u64] == "torrents" {
+        if get {
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"torrents\":[")
+            for i in 0u64..e.torrents.len() {
+                if i > 0u64 { b.push_byte(',') }
+                e.push_details(i, now, mut b)
+            }
+            b.push_str("]}")
+            e.reply(c, 200u64, std.bytes.Bytes.into_str_lossy(move b))
+        } else if r.method == "POST" { e.post_torrent(c, r, now) }
+        else { e.reply_error(c, 405u64, "Method not allowed") }
+        return
+    }
+    if n < 2u64 || parts[0u64] != "torrents" {
+        e.reply_error(c, 404u64, "Unknown endpoint")
+        return
+    }
+    let i = e.find(parts[1u64]) ?? {
+        e.reply_error(c, 404u64, "Torrent not found")
+        return
+    }
+    let action = if n > 2u64 { parts[2u64].clone() } else { "" }
+    if get || r.method == "HEAD" {
+        let head_only = !get
+        if action == "" || action == "stats" { e.reply_details(c, i, now) }
+        else if action == "metadata" {
+            let data: Vec<u8> = match e.torrents[i].meta {
+                .Some(m) => m.torrent_bytes()
+                .None => []
+            }
+            if data.is_empty() { e.reply_error(c, 500u64, "Metadata not available") } else { e.reply_bytes(c, "application/x-bittorrent", data, head_only) }
+        }
+        else if action == "haves" { e.reply_bytes(c, "application/octet-stream", ht.storage.bitfield(e.torrents[i].have), head_only) }
+        else if action == "stream" && n > 3u64 { e.start_stream(c, i, parts[3u64], r.range, head_only, now) }
+        else { e.reply_error(c, 404u64, "Unknown endpoint") }
+        return
+    }
+    if r.method != "POST" {
+        e.reply_error(c, 405u64, "Method not allowed")
+        return
+    }
+    if action == "start" { e.user_start(i, now) }
+    else if action == "pause" { e.pause(i, false, now) }
+    else if action == "forget" { e.remove(i, now) }
+    else if action == "update_only_files" {
+        let count = match e.torrents[i].meta {
+            .Some(m) => m.files.len()
+            .None => 100000u64
+        }
+        let only = parse_only(std.text.from_utf8_lossy(r.body), count) ?? {
+            e.reply_error(c, 400u64, "Expected {\"only_files\":[0,1]}")
+            return
+        }
+        e.select_files(i, .Some(only))
+    }
+    else if action == "add_peers" {
+        let rows = ht.util.words(std.text.from_utf8_lossy(r.body))
+        for k in 0u64..rows.len() {
+            let u = ht.util.parse_url("tcp://${rows[k]}") ?? continue
+            if ht.util.Addr.parse(u.host, u.port) is .Some(a) { e.offer(i, a, MANUAL) }
+        }
+    }
+    else {
+        e.reply_error(c, 404u64, "Unknown endpoint")
+        return
+    }
+    e.save(now)
+    e.changed = true
+    e.reply(c, 200u64, "{\"ok\":true}")
+}
+
+@derive(std.Json)
+struct OnlyFiles { only_files: Vec<u64> }
+
+priv fn parse_only(text: str, files: u64) -> Option<Vec<u64>> {
+    let v = std.json.decode<OnlyFiles>(text) ?? return .None
+    let out: Vec<u64> = []
+    for k in 0u64..v.only_files.len() {
+        let x = v.only_files[k]
+        if x >= files { return .None }
+        if !out.contains(x) { out.push(x) }
+    }
+    .Some(out)
+}
+
+fn Engine.reply_details(mut e: Engine, c: u64, i: u64, now: u64) {
+    let b = std.bytes.Bytes.new()
+    e.push_details(i, now, mut b)
+    e.reply(c, 200u64, std.bytes.Bytes.into_str_lossy(move b))
+}
+
+fn Engine.post_torrent(mut e: Engine, c: u64, r: Request, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let root = e.root.clone()
+    let start = true
+    for field in r.query.split("&") {
+        let eq = field.find("=") ?? continue
+        let key = ht.util.percent_decode(field[0u64..eq], true)
+        let value = ht.util.percent_decode(field[(eq + 1u64)..field.len()], true)
+        if key == "output_folder" && !value.is_empty() { root = value }
+        else if key == "paused" { start = value != "true" }
+    }
+    let magnet = r.body.len() >= 7u64 && ht.util.ascii_lower(std.text.from_utf8_lossy(r.body[0u64..7u64])) == "magnet:"
+    let failed = ""
+    let id = try {
+        if magnet { e.add_magnet(std.text.from_utf8_lossy(r.body), root, start, now)? } else { e.add_torrent(r.body, root, start, now)? }
+    } catch {
+        err => {
+            failed = err.message.clone()
+            ""
+        }
+    }
+    e.changed = true
+    match e.find(id) {
+        .Some(i) => e.reply_details(c, i, now)
+        .None => e.reply_error(c, 400u64, failed)
+    }
+}
+
+fn Engine.push_details(e: Engine, i: u64, now: u64, mut b: std.bytes.Bytes) {
+    let row = e.row(i, now)
+    b.push_str("{\"id\":\"${row.id}\",\"info_hash\":\"${row.id}\",\"name\":")
+    ht.util.push_json_str(mut b, row.name)
+    b.push_str(",\"state\":\"${ht.util.ascii_lower(row.status.name())}\",\"progress\":${ht.util.two_decimals(row.progress)}")
+    b.push_str(",\"downloaded_bytes\":${row.down},\"uploaded_bytes\":${row.up},\"live_peers\":${row.peers},\"error\":")
+    if row.error.is_empty() { b.push_str("null") } else { ht.util.push_json_str(mut b, row.error) }
+    b.push_str(",\"files\":[")
+    let d = e.detail(i)
+    for f in 0u64..d.files.len() {
+        if f > 0u64 { b.push_byte(',') }
+        b.push_str("{\"id\":$f,\"name\":")
+        ht.util.push_json_str(mut b, d.files[f].path)
+        b.push_str(",\"length\":${d.files[f].size},\"included\":${d.files[f].on},\"stream_url\":\"http://127.0.0.1:${e.api_port}/torrents/${row.id}/stream/$f\"}")
+    }
+    b.push_str("]}")
+}
+
+/// "bytes=a-b", "bytes=a-" or "bytes=-n" against a file's size, as (first, end). `.None` when it can't be served.
+pub fn parse_range(header: str, size: u64) -> Option<(u64, u64)> {
+    if header.is_empty() { return .Some((0u64, size)) }
+    if size == 0u64 || !header.starts_with("bytes=") { return .None }
+    let spec = header[6u64..header.len()].clone()
+    let dash = spec.find("-") ?? return .None
+    let a = spec[0u64..dash].clone()
+    let b = spec[(dash + 1u64)..spec.len()].clone()
+    if a.is_empty() {
+        let n = std.num.parse_u64(b) ?? return .None
+        if n == 0u64 { return .None }
+        return .Some((ht.util.sat_sub(size, n), size))
+    }
+    let first = std.num.parse_u64(a) ?? return .None
+    let last = if b.is_empty() { size - 1u64 } else { std.num.parse_u64(b) ?? return .None }
+    if first >= size || last < first { return .None }
+    .Some((first, std.num.min(last, size - 1u64) + 1u64))
+}
+
+/// The type a player or browser expects for a file name.
+pub fn content_type(path: str) -> str {
+    let dot = path.rfind(".") ?? return "application/octet-stream"
+    match ht.util.ascii_lower(path[(dot + 1u64)..path.len()]) {
+        "mp4" => "video/mp4"
+        "m4v" => "video/mp4"
+        "mkv" => "video/x-matroska"
+        "webm" => "video/webm"
+        "avi" => "video/x-msvideo"
+        "mov" => "video/quicktime"
+        "wmv" => "video/x-ms-wmv"
+        "mpg" => "video/mpeg"
+        "mpeg" => "video/mpeg"
+        "ts" => "video/mp2t"
+        "mp3" => "audio/mpeg"
+        "m4a" => "audio/mp4"
+        "aac" => "audio/aac"
+        "flac" => "audio/flac"
+        "ogg" => "audio/ogg"
+        "opus" => "audio/ogg"
+        "wav" => "audio/wav"
+        "srt" => "application/x-subrip"
+        "vtt" => "text/vtt"
+        "txt" => "text/plain; charset=utf-8"
+        "jpg" => "image/jpeg"
+        "jpeg" => "image/jpeg"
+        "png" => "image/png"
+        "gif" => "image/gif"
+        "pdf" => "application/pdf"
+        _ => "application/octet-stream"
+    }
+}
+
+fn Engine.start_stream(mut e: Engine, c: u64, i: u64, file: str, range: str, head_only: bool, now: u64) {
+    let f = std.num.parse_u64(file) ?? {
+        e.reply_error(c, 400u64, "Missing file index")
+        return
+    }
+    let found: Option<(u64, u64, str)> = match e.torrents[i].meta {
+        .Some(m) => if f < m.files.len() { .Some((m.files[f].offset, m.files[f].size, m.files[f].path.clone())) } else { .None }
+        .None => .None
+    }
+    let .Some(hit) = found else {
+        e.reply_error(c, 404u64, "The file is not available")
+        return
+    }
+    let (offset, size, path) = hit
+    let span = parse_range(range, size) ?? {
+        e.conns[c].outbox.push_str(head_of(416u64, "application/octet-stream", 0u64, "Content-Range: bytes */$size\r\n"))
+        e.conns[c].closing = true
+        return
+    }
+    let (first, end) = span
+    let more = if range.is_empty() { "Accept-Ranges: bytes\r\n" } else { "Accept-Ranges: bytes\r\nContent-Range: bytes $first-${ht.util.sat_sub(end, 1u64)}/$size\r\n" }
+    let head = head_of(if range.is_empty() { 200u64 } else { 206u64 }, content_type(path), end - first, more)
+    if head_only || first == end {
+        e.conns[c].outbox.push_str(head)
+        e.conns[c].closing = true
+        return
+    }
+    e.conns[c].torrent = e.torrents[i].uid
+    e.conns[c].head = head
+    e.conns[c].at = offset + first
+    e.conns[c].end = offset + end
+    e.conns[c].file_end = offset + size
+    e.conns[c].waiting = now
+}
+
+/// Moves streams on, and tells their torrents which pieces to fetch first.
+fn Engine.turn_conns(mut e: Engine, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let streaming = false
+    for c in 0u64..e.conns.len() {
+        if !e.conns[c].alive || e.conns[c].closing { continue }
+        if e.conns[c].torrent == 0u64 {
+            if now > e.conns[c].since + 30000u64 { e.close_conn(c) }
+            continue
+        }
+        streaming = true
+        e.feed_stream(c, now)
+    }
+    for i in 0u64..e.torrents.len() {
+        if !streaming && e.torrents[i].urgent.is_empty() { continue }
+        let want = e.wanted_now(i)
+        if want != e.torrents[i].urgent {
+            e.torrents[i].urgent = move want
+            e.torrents[i].rev += 1u64
+        }
+    }
+}
+
+fn Engine.feed_stream(mut e: Engine, c: u64, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let i = e.by_uid(e.conns[c].torrent) ?? {
+        e.close_conn(c)
+        return
+    }
+    let size = match e.torrents[i].meta {
+        .Some(m) => m.piece_length.to_u64()
+        .None => return
+    }
+    while e.conns[c].at < e.conns[c].end && e.conns[c].outbox.len() < 524288u64 {
+        let at = e.conns[c].at
+        let p = at / size
+        if !e.torrents[i].ready || !e.torrents[i].have[p] {
+            let why = if !e.torrents[i].running { "Torrent is paused" } else if now > e.conns[c].waiting + 60000u64 { "Timed out waiting for stream data" } else { "" }
+            if !why.is_empty() { e.end_stream(c, why) }
+            return
+        }
+        e.conns[c].waiting = now
+        let len = std.num.min(std.num.min(65536u64, e.conns[c].end - at), (p + 1u64) * size - at)
+        let data = e.take_buf(0u64)
+        let ok = e.read_block(i, at, len, mut data, now)
+        if ok {
+            if !e.conns[c].head.is_empty() {
+                let head = std.mem.replace(mut e.conns[c].head, "")
+                e.conns[c].outbox.push_str(head)
+            }
+            e.conns[c].outbox.push_bytes(data)
+            e.conns[c].at = at + len
+        }
+        e.give_buf(move data)
+        if !ok {
+            e.end_stream(c, "The file could not be read")
+            return
+        }
+    }
+    if e.conns[c].at >= e.conns[c].end {
+        e.conns[c].torrent = 0u64
+        e.conns[c].closing = true
+    } else { e.conns[c].waiting = now }
+}
+
+/// Before the first byte an error can still be told; later the connection just ends.
+fn Engine.end_stream(mut e: Engine, c: u64, why: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    if e.conns[c].head.is_empty() {
+        e.close_conn(c)
+        return
+    }
+    e.conns[c].torrent = 0u64
+    e.reply_error(c, 500u64, why)
+}
+
+fn Engine.wanted_now(e: Engine, i: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let size = match e.torrents[i].meta {
+        .Some(m) => m.piece_length.to_u64()
+        .None => return out
+    }
+    if !e.torrents[i].ready { return out }
+    for c in 0u64..e.conns.len() {
+        if !e.conns[c].alive || e.conns[c].torrent != e.torrents[i].uid { continue }
+        let last = (std.num.min(e.conns[c].at + READ_AHEAD, e.conns[c].file_end) - 1u64) / size
+        let n = 0u64
+        for p in (e.conns[c].at / size)..(last + 1u64) {
+            if n >= 64u64 { break }
+            if e.torrents[i].have[p] || out.contains(p.to_u32()) { continue }
+            out.push(p.to_u32())
+            n += 1u64
+        }
+    }
+    out
+}

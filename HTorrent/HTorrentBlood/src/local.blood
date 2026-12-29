@@ -1,0 +1,186 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0. Follows HTorrent's Kotlin LocalDiscovery.kt, which adapted
+// rqbit's librqbit_lsd and upnp crates (Copyright 2021 Igor Katson, Apache-2.0; see RQBIT-NOTICE.md).
+/// Peers on the local network (BEP 14), and the router's port forwarding (UPnP).
+namespace ht.local
+
+/// The local-discovery message for a torrent.
+pub fn lsd_message(hash: ht.util.InfoHash, port: u16, cookie: str, v6: bool) -> str {
+    let host = if v6 { "[ff15::efc0:988f]:6771" } else { "239.192.152.143:6771" }
+    "BT-SEARCH * HTTP/1.1\r\nHost: $host\r\nPort: $port\r\nInfohash: ${hash.to_hex()}\r\ncookie: $cookie\r\n\r\n"
+}
+
+/// The torrents another client announced and its port; `.None` for our own messages and anything else.
+pub fn parse_lsd(data: [u8], cookie: str) -> Option<(Vec<ht.util.InfoHash>, u16)> {
+    let text = std.text.from_utf8_lossy(data[0u64..std.num.min(data.len(), 4096u64)])
+    let rows = ht.util.lines(text)
+    if rows.is_empty() || rows[0u64] != "BT-SEARCH * HTTP/1.1" { return .None }
+    let hashes: Vec<ht.util.InfoHash> = []
+    let port = 0u16
+    for i in 1u64..rows.len() {
+        let colon = rows[i].find(":") ?? continue
+        let key = ht.util.ascii_lower(rows[i][0u64..colon].trim())
+        let value = rows[i][(colon + 1u64)..rows[i].len()].trim().clone()
+        if key == "cookie" && value == cookie { return .None }
+        if key == "port" {
+            let p = std.num.parse_u64(value) ?? 0u64
+            if p > 0u64 && p < 65536u64 { port = p.to_u16() }
+        }
+        if key == "infohash" && hashes.len() < 64u64 { if ht.util.InfoHash.from_hex(value) is .Some(h) { hashes.push(h) } }
+    }
+    if port == 0u16 || hashes.is_empty() { return .None }
+    .Some((hashes, port))
+}
+
+struct Service {
+    url: str
+    kind: str
+    ip: str
+}
+
+enum Phase { Rest, Searching, Describing, MapTcp, MapUdp }
+
+/// Keeps our two ports open on the router. The leases last a minute, so they end soon after HTorrent does.
+pub struct PortMap {
+    pub sock: i32
+    tcp: u16
+    udp: u16
+    phase: Phase
+    service: Option<Service>
+    from: ht.util.Addr
+    location: str
+    handle: u64
+    at: u64
+}
+
+pub fn PortMap.open(tcp: u16, udp: u16, now: u64) -> PortMap needs { std.sys.Net } {
+    PortMap {
+        sock: ht.net.udp(false, 0u16), tcp, udp, phase: .Rest, service: .None, from: ht.util.Addr.v4(0u32, 0u16),
+        location: "", handle: 0u64, at: now,
+    }
+}
+
+pub fn PortMap.tick(mut p: PortMap, now: u64) needs { std.sys.Net, ht.os.Win } {
+    match p.phase {
+        .Rest => {
+            if now < p.at { return }
+            if p.service.is_some() {
+                let port = p.tcp
+                map_port(mut p, port, "TCP")
+                p.phase = .MapTcp
+                return
+            }
+            let ask = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n"
+            let _ = ht.net.send_to(p.sock, ht.util.Addr.v4(0xEFFFFFFAu32, 1900u16), ask)
+            p.at = now + 2500u64
+            p.phase = .Searching
+        }
+        .Searching => if now >= p.at { rest(mut p, now) }
+        .Describing => {
+            let r = ht.os.http_poll(p.handle) ?? return
+            p.handle = 0u64
+            if r.ok() { p.service = find_service(std.text.from_utf8_lossy(r.body), p.location, p.from) }
+            if p.service.is_some() { p.at = now } else { p.at = now + 30000u64 }
+            p.phase = .Rest
+        }
+        .MapTcp => {
+            let r = ht.os.http_poll(p.handle) ?? return
+            p.handle = 0u64
+            if !r.ok() { p.service = .None; rest(mut p, now); return }
+            let port = p.udp
+            if port == 0u16 { rest(mut p, now); return }
+            map_port(mut p, port, "UDP")
+            p.phase = .MapUdp
+        }
+        .MapUdp => {
+            let _ = ht.os.http_poll(p.handle) ?? return
+            p.handle = 0u64
+            rest(mut p, now)
+        }
+    }
+}
+
+priv fn rest(mut p: PortMap, now: u64) {
+    p.phase = .Rest
+    p.at = now + 30000u64
+}
+
+/// A router's answer to the search.
+pub fn PortMap.receive(mut p: PortMap, data: [u8], from: ht.util.Addr) needs { ht.os.Win } {
+    if !(p.phase is .Searching) { return }
+    let rows = ht.util.lines(std.text.from_utf8_lossy(data[0u64..std.num.min(data.len(), 8192u64)]))
+    for i in 0u64..rows.len() {
+        if !ht.util.ascii_lower(rows[i]).starts_with("location:") { continue }
+        let url = rows[i][9u64..rows[i].len()].trim().clone()
+        if !same_host(url, from) { return }
+        p.from = from
+        p.location = url.clone()
+        p.handle = ht.os.http_begin(ht.os.HttpRequest { url, timeout_ms: 2000i32, redirects: false, max: 1048576u64 })
+        p.phase = .Describing
+        return
+    }
+}
+
+/// Only the device that answered may be asked: nothing on the network can point us elsewhere.
+priv fn same_host(url: str, from: ht.util.Addr) -> bool {
+    let u = ht.util.parse_url(url) ?? return false
+    if u.scheme != "http" && u.scheme != "https" { return false }
+    match ht.util.Addr.parse(u.host, from.port) {
+        .Some(a) => a == from
+        .None => false
+    }
+}
+
+/// The text inside the first `<name>` of `xml`.
+priv fn tag(xml: str, name: str) -> Option<str> {
+    let open = "<$name>"
+    let a = xml.find(open) ?? return .None
+    let rest = xml[(a + open.len())..xml.len()].clone()
+    let b = rest.find("</$name>") ?? return .None
+    .Some(rest[0u64..b].trim().replace("&amp;", "&"))
+}
+
+priv fn find_service(xml: str, location: str, from: ht.util.Addr) -> Option<Service> needs { ht.os.Win } {
+    let base = match tag(xml, "URLBase") {
+        .Some(b) => if b.is_empty() { location.clone() } else { b }
+        .None => location.clone()
+    }
+    for block in xml.split("<service>") {
+        let kind = tag(block, "serviceType") ?? continue
+        let known = (kind.contains("service:WANIPConnection:") || kind.contains("service:WANPPPConnection:")) && (kind.ends_with(":1") || kind.ends_with(":2"))
+        if !known || kind.contains("<") || kind.contains("\"") { continue }
+        let control = tag(block, "controlURL") ?? continue
+        let url = join_url(base, control)
+        if !same_host(url, from) { continue }
+        let ip = ht.os.Win.local_ip_for(from.lo.to_u32())
+        if ip == 0u32 { continue }
+        return .Some(Service { url, kind, ip: ht.util.format_ipv4(ip) })
+    }
+    .None
+}
+
+/// `path` as seen from the page `base`.
+pub fn join_url(base: str, path: str) -> str {
+    if path.contains("://") { return path.clone() }
+    let u = ht.util.parse_url(base) ?? return path.clone()
+    let site = "${u.scheme}://${u.host}:${u.port}"
+    if path.starts_with("//") { return "${u.scheme}:$path" }
+    if path.starts_with("/") { return "$site$path" }
+    let q = u.path_and_query.find("?") ?? u.path_and_query.len()
+    let page = u.path_and_query[0u64..q].clone()
+    let slash = page.rfind("/") ?? 0u64
+    if path.starts_with("?") { return "$site$page$path" }
+    "$site${page[0u64..slash]}/$path"
+}
+
+priv fn map_port(mut p: PortMap, port: u16, protocol: str) needs { ht.os.Win } {
+    let (url, kind, ip) = match p.service {
+        .Some(s) => (s.url.clone(), s.kind.clone(), s.ip.clone())
+        .None => return
+    }
+    let body = "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:AddPortMapping xmlns:u=\"$kind\"><NewRemoteHost></NewRemoteHost><NewExternalPort>$port</NewExternalPort><NewProtocol>$protocol</NewProtocol><NewInternalPort>$port</NewInternalPort><NewInternalClient>$ip</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>HTorrent</NewPortMappingDescription><NewLeaseDuration>60</NewLeaseDuration></u:AddPortMapping></s:Body></s:Envelope>"
+    let raw: [u8] = body
+    p.handle = ht.os.http_begin(ht.os.HttpRequest {
+        url, method: "POST", headers: "Content-Type: text/xml; charset=utf-8\r\nSOAPAction: \"$kind#AddPortMapping\"\r\n",
+        body: raw.to_vec(), timeout_ms: 2000i32, redirects: false, max: 1048576u64,
+    })
+}

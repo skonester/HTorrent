@@ -1,0 +1,1658 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0. The one-loop design follows bloodtorrent's engine.blood
+// (https://github.com/Illyism/bloodtorrent, Copyright (c) 2026 Ilias Ism, MIT; see BLOODTORRENT-NOTICE.md). The behaviour
+// follows HTorrent's Kotlin Session.kt, adapted from rqbit (Copyright 2021 Igor Katson, Apache-2.0; see RQBIT-NOTICE.md).
+/// The torrent engine: one loop owns every torrent and socket, so nothing here needs a lock. Other tasks send `Cmd`s and
+/// read the `View` it publishes. Hashing and writing happen in `ht.storage`'s workers.
+namespace ht.engine
+
+@derive(Copy, Eq)
+pub enum Status { Initializing, Metadata, Downloading, Seeding, Finished, Paused, Stopped, Error }
+
+pub fn Status.name(s: Status) -> str {
+    match s {
+        .Initializing => "INITIALIZING"
+        .Metadata => "METADATA"
+        .Downloading => "DOWNLOADING"
+        .Seeding => "SEEDING"
+        .Finished => "FINISHED"
+        .Paused => "PAUSED"
+        .Stopped => "STOPPED"
+        .Error => "ERROR"
+    }
+}
+
+/// How a peer became known, as the Peers tab names it.
+const SOURCES: [str; 6] = ["tracker", "dht", "pex", "lsd", "manual", "incoming"]
+const TRACKER: u8 = 0u8
+const DHT: u8 = 1u8
+const PEX: u8 = 2u8
+const LSD: u8 = 3u8
+const MANUAL: u8 = 4u8
+const INCOMING: u8 = 5u8
+
+const NO_SLOT: i32 = -1i32
+/// The piece is being checked and written by a worker.
+const BUSY: i32 = -2i32
+
+struct Known {
+    addr: ht.util.Addr
+    source: u8
+    /// When we last tried it; 0 for never.
+    tried: u64
+    /// It had everything, so it is no use once we do too.
+    seed: bool
+}
+
+/// A piece being downloaded.
+struct Active {
+    piece: u32
+    buf: std.bytes.Bytes
+    /// One entry a block: 0 wanted, 1 requested, 2 here, 3 requested from several peers.
+    blocks: Vec<u8>
+    /// No block before this one is wanted.
+    low: u64
+    got: u64
+    /// Peers that sent blocks of it.
+    from: Vec<u64>
+    /// Only this peer may send it (after a bad copy from several peers); 0 for anyone.
+    only: u64
+}
+
+struct Tier {
+    id: u64
+    urls: Vec<str>
+    at: u64
+    next: u64
+    busy: bool
+}
+
+struct Torrent {
+    uid: u64
+    hash: ht.util.InfoHash
+    name: str
+    tiers: Vec<Vec<str>>
+    user_trackers: Vec<str>
+    root: str
+    magnet: str
+    meta: Option<ht.metainfo.Metainfo>
+    /// The chosen files; `.None` means all.
+    only: Option<Vec<u64>>
+    status: Status
+    error: str
+    running: bool
+    /// Grows with every start and pause; late tracker answers carry an old one.
+    epoch: u64
+    /// Grows with every recheck; late results from the disk workers carry an old one.
+    data: u64
+    /// `have` is known: resumed or checked.
+    ready: bool
+    have: Vec<bool>
+    needed: Vec<bool>
+    slot: Vec<i32>
+    active: Vec<Active>
+    have_bytes: u64
+    sel_bytes: u64
+    sel_have: u64
+    /// Pieces before this one are all here or not needed.
+    cursor: u64
+    /// Changes when a peer that found nothing to request should look again.
+    rev: u64
+    /// Pieces a player waits for, soonest first.
+    urgent: Vec<u32>
+    /// Pieces that arrived broken from several peers, and the one peer that may send them again.
+    retry: Vec<(u32, u64)>
+    check_next: u64
+    check_out: u64
+    resume_dirty: bool
+    down: u64
+    up: u64
+    last_down: u64
+    last_up: u64
+    down_speed: u64
+    up_speed: u64
+    seeded_before: u64
+    seeding_since: u64
+    ignore_limit: bool
+    known: Vec<Known>
+    known_at: Map<ht.util.Addr, u64>
+    banned: Vec<ht.util.Addr>
+    plan: Vec<Tier>
+    started: Vec<str>
+    completed: Vec<str>
+    states: Map<str, str>
+    next_dht: u64
+    next_lsd: u64
+}
+
+pub struct Options {
+    /// Bytes a second; 0 for no limit.
+    pub down: u64 = 0u64
+    pub up: u64 = 0u64
+    pub seed_ratio: f64 = 0.0
+    pub seed_minutes: u64 = 0u64
+    /// Trackers added to public torrents.
+    pub extra: Vec<str> = []
+}
+
+pub enum Cmd {
+    AddTorrent { data: Vec<u8>, root: str, start: bool }
+    AddMagnet { link: str, root: str, start: bool }
+    Start(str)
+    Pause(str)
+    Stop(str)
+    StartAll
+    PauseAll
+    StopAll
+    Recheck(str)
+    Remove(str)
+    /// Choose files; an empty list of flags means all.
+    Select { id: str, on: Vec<bool> }
+    AddTrackers { id: str, urls: Vec<str> }
+    Reannounce(str)
+    AddPeer { id: str, addr: ht.util.Addr }
+    /// The torrent whose files, trackers and peers the view should hold.
+    Watch(str)
+    Set(Options)
+    DefaultRoot(str)
+    Block(ht.blocklist.Blocklist)
+    Quit
+}
+
+pub struct Row {
+    pub id: str
+    pub name: str
+    pub status: Status
+    pub progress: f64
+    pub down: u64
+    pub up: u64
+    pub down_speed: u64
+    pub up_speed: u64
+    pub peers: u64
+    pub error: str
+    pub root: str
+    pub ratio: f64
+    pub seeded_s: u64
+    pub magnet: str
+}
+
+pub struct FileRow {
+    pub path: str
+    pub size: u64
+    pub on: bool
+    /// Filler between files; not shown.
+    pub pad: bool = false
+}
+
+pub struct TrackerRow {
+    pub url: str
+    pub added: bool
+    pub state: str
+}
+
+pub struct Detail {
+    pub id: str = ""
+    pub ready: bool = false
+    pub private: bool = false
+    pub files: Vec<FileRow> = []
+    pub trackers: Vec<TrackerRow> = []
+    pub peers: Vec<str> = []
+}
+
+/// What the window shows; published every second and after every command.
+pub struct View {
+    pub rows: Vec<Row> = []
+    pub detail: Detail = Detail {}
+    pub nodes: u64 = 0u64
+    pub port: u16 = 0u16
+    pub dht_port: u16 = 0u16
+    pub api_port: u16 = 0u16
+    pub ranges: u64 = 0u64
+    /// Things to tell the user; the window takes them.
+    pub errors: Vec<str> = []
+    pub ready: bool = false
+    pub done: bool = false
+}
+
+pub struct Setup {
+    /// The folder with the session file.
+    pub dir: str
+    pub root: str
+    pub port: u16
+    pub resume: bool = true
+    /// False in tests: no DHT, local discovery or router, and only this computer's own addresses.
+    pub online: bool = true
+    pub options: Options = Options {}
+}
+
+struct OpenFile {
+    torrent: u64
+    file: u64
+    fd: i32
+    used: u64
+}
+
+pub struct Engine {
+    dir: str
+    root: str
+    peer_id: [u8; 20]
+    pub port: u16
+    pub api_port: u16
+    listen4: i32
+    listen6: i32
+    api: i32
+    lsd4: i32
+    lsd6: i32
+    online: bool
+    opts: Options
+    block: ht.blocklist.Blocklist
+    torrents: Vec<Torrent>
+    peers: Vec<Peer>
+    conns: Vec<Conn>
+    next_id: u64
+    dht: ht.dht.Dht
+    trackers: ht.trackers.Client
+    ports: ht.local.PortMap
+    cookie: str
+    /// Name lookups for DHT nodes that torrents name.
+    names: Vec<(u64, u16)>
+    boot: Vec<(u64, u16)>
+    down_tokens: u64
+    up_tokens: u64
+    refilled: u64
+    pool: Vec<std.bytes.Bytes>
+    jobs: Vec<ht.storage.Job>
+    /// Who sent the pieces the workers have now: torrent, piece, peers.
+    senders: Vec<(u64, u32, Vec<u64>)>
+    /// Pieces with the workers.
+    writing: u64
+    fresh: Vec<(i32, u64)>
+    dead: Vec<i32>
+    files: Vec<OpenFile>
+    dirty: bool
+    saved: u64
+    ticked: u64
+    watch: str
+    errors: Vec<str>
+    changed: bool
+    quit: bool
+}
+
+const LISTEN4: u64 = 2u64
+const LISTEN6: u64 = 3u64
+const API: u64 = 4u64
+const UDP_DHT: u64 = 5u64
+const UDP_TRACKER4: u64 = 6u64
+const UDP_TRACKER6: u64 = 7u64
+const UDP_LSD4: u64 = 8u64
+const UDP_LSD6: u64 = 9u64
+const UDP_SSDP: u64 = 10u64
+const PEERS: u64 = 1u64 << 62u64
+const CONNS: u64 = 1u64 << 61u64
+
+pub fn mono_ms() -> u64 { std.perf.now_ns() / 1000000u64 + 1000000u64 }
+
+pub fn id_text(h: ht.util.InfoHash) -> str { h.to_hex() }
+
+fn Engine.find(e: Engine, id: str) -> Option<u64> {
+    for i in 0u64..e.torrents.len() { if e.torrents[i].hash.to_hex() == id { return .Some(i) } }
+    .None
+}
+
+fn Engine.by_uid(e: Engine, uid: u64) -> Option<u64> {
+    for i in 0u64..e.torrents.len() { if e.torrents[i].uid == uid { return .Some(i) } }
+    .None
+}
+
+fn Torrent.private(t: Torrent) -> bool {
+    match t.meta {
+        .Some(m) => m.private
+        .None => false
+    }
+}
+
+fn Torrent.total(t: Torrent) -> u64 {
+    match t.meta {
+        .Some(m) => m.total_length
+        .None => 0u64
+    }
+}
+
+/// Every byte is here.
+fn Torrent.complete(t: Torrent) -> bool { t.ready && t.have_bytes == t.total() }
+
+/// Every chosen byte is here.
+fn Torrent.finished(t: Torrent) -> bool { t.ready && t.sel_have == t.sel_bytes }
+
+fn Torrent.ratio(t: Torrent) -> f64 {
+    let size = if t.ready && t.sel_bytes > 0u64 { t.sel_bytes } else { t.total() }
+    if size == 0u64 { 0.0 } else { t.up.to_f64() / size.to_f64() }
+}
+
+fn Torrent.seeded_ms(t: Torrent, now: u64) -> u64 {
+    t.seeded_before + if t.seeding_since > 0u64 { ht.util.sat_sub(now, t.seeding_since) } else { 0u64 }
+}
+
+// ---- Adding, starting and stopping ----
+
+priv fn new_torrent(uid: u64, hash: ht.util.InfoHash, name: str, tiers: Vec<Vec<str>>, root: str, magnet: str, move meta: Option<ht.metainfo.Metainfo>, only: Option<Vec<u64>>) -> Torrent {
+    Torrent {
+        uid, hash, name: name.clone(), tiers: tiers.clone(), user_trackers: [], root: ht.storage.clean_path(root), magnet: magnet.clone(),
+        meta: move meta, only: only.clone(), status: .Paused, error: "", running: false, epoch: 1u64, data: 1u64, ready: false, have: [], needed: [],
+        slot: [], active: [], have_bytes: 0u64, sel_bytes: 0u64, sel_have: 0u64, cursor: 0u64, rev: 1u64, urgent: [], retry: [],
+        check_next: 0u64, check_out: 0u64, resume_dirty: false, down: 0u64, up: 0u64, last_down: 0u64, last_up: 0u64, down_speed: 0u64,
+        up_speed: 0u64, seeded_before: 0u64, seeding_since: 0u64, ignore_limit: false, known: [], known_at: Map.new(), banned: [],
+        plan: [], started: [], completed: [], states: Map.new(), next_dht: 0u64, next_lsd: 0u64,
+    }
+}
+
+/// Adds a .torrent file; returns the torrent's id. The same torrent again only brings its trackers.
+fn Engine.add_torrent(mut e: Engine, data: [u8], root: str, start: bool, now: u64) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } fails { ht.metainfo.MetaError } {
+    let meta = ht.metainfo.parse_torrent(data)?
+    let hash = meta.info_hash
+    if e.join_existing(hash, meta.tiers, start, now) { return hash.to_hex() }
+    let file = "${e.dir}\\${hash.to_hex()}.torrent"
+    if !ht.util.save_file(file, meta.torrent_bytes()) { fail ht.metainfo.MetaError { message: "Could not save the torrent in ${e.dir}" } }
+    let uid = e.id()
+    let name = meta.name.clone()
+    let tiers = meta.tiers.clone()
+    e.torrents.push(new_torrent(uid, hash, name, tiers, root, "", .Some(move meta), .None))
+    e.added(start, now)
+    hash.to_hex()
+}
+
+fn Engine.add_magnet(mut e: Engine, link: str, root: str, start: bool, now: u64) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } fails { ht.metainfo.MetaError } {
+    let m = ht.metainfo.parse_magnet(link)?
+    let tiers: Vec<Vec<str>> = []
+    for i in 0u64..m.trackers.len() { tiers.push([m.trackers[i].clone()]) }
+    if e.join_existing(m.info_hash, tiers, start, now) { return m.info_hash.to_hex() }
+    let uid = e.id()
+    let name = match m.name {
+        .Some(n) => if n.trim().is_empty() { m.info_hash.to_hex() } else { n.clone() }
+        .None => m.info_hash.to_hex()
+    }
+    e.torrents.push(new_torrent(uid, m.info_hash, name, tiers, root, link.trim(), .None, m.only))
+    e.added(start, now)
+    m.info_hash.to_hex()
+}
+
+fn Engine.id(mut e: Engine) -> u64 {
+    e.next_id += 1u64
+    e.next_id
+}
+
+fn Engine.added(mut e: Engine, start: bool, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let i = e.torrents.len() - 1u64
+    if start { e.start(i, now) }
+    e.save(now)
+}
+
+fn Engine.join_existing(mut e: Engine, hash: ht.util.InfoHash, tiers: Vec<Vec<str>>, start: bool, now: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let i = e.find(hash.to_hex()) ?? return false
+    let urls: Vec<str> = []
+    for a in 0u64..tiers.len() { for b in 0u64..tiers[a].len() { urls.push(tiers[a][b].clone()) } }
+    let _ = e.add_trackers(i, urls)
+    if start { e.start(i, now) }
+    e.save(now)
+    true
+}
+
+/// Adds the trackers not listed yet; returns how many were new.
+fn Engine.add_trackers(mut e: Engine, i: u64, urls: [str]) -> u64 {
+    let fresh = new_trackers(e.torrents[i].tiers, e.torrents[i].user_trackers, urls)
+    let n = fresh.len()
+    if n == 0u64 { return 0u64 }
+    for k in 0u64..n { e.torrents[i].user_trackers.push(fresh[k].clone()) }
+    e.replan(i)
+    e.reannounce(i)
+    e.dirty = true
+    n
+}
+
+pub fn new_trackers(tiers: Vec<Vec<str>>, user: Vec<str>, urls: [str]) -> Vec<str> {
+    let fresh: Vec<str> = []
+    for k in 0u64..urls.len() {
+        let u = urls[k].trim().clone()
+        if fresh.contains(u) || user.contains(u) || !ht.util.is_tracker_url(u) || fresh.len() + user.len() >= 500u64 { continue }
+        let known = false
+        for t in 0u64..tiers.len() { if tiers[t].contains(u) { known = true } }
+        if !known { fresh.push(u) }
+    }
+    fresh
+}
+
+fn Engine.reannounce(mut e: Engine, i: u64) {
+    for k in 0u64..e.torrents[i].plan.len() { e.torrents[i].plan[k].next = 0u64 }
+    e.torrents[i].next_dht = 0u64
+}
+
+/// The tiers to announce to: the torrent's own, the user's, then (public torrents only) the extra ones.
+fn Engine.replan(mut e: Engine, i: u64) {
+    let want: Vec<Vec<str>> = e.torrents[i].tiers.clone()
+    for k in 0u64..e.torrents[i].user_trackers.len() { want.push([e.torrents[i].user_trackers[k].clone()]) }
+    if !e.torrents[i].private() {
+        let have: Set<str> = Set.new()
+        for a in 0u64..want.len() { for b in 0u64..want[a].len() { let _ = have.insert(want[a][b].clone()) } }
+        for k in 0u64..e.opts.extra.len() { if !have.contains(e.opts.extra[k]) { want.push([e.opts.extra[k].clone()]) } }
+    }
+    let old = std.mem.replace(mut e.torrents[i].plan, [])
+    for a in 0u64..want.len() {
+        let kept: Option<u64> = .None
+        for b in 0u64..old.len() { if kept.is_none() && old[b].urls == want[a] { kept = .Some(b) } }
+        let tier = match kept {
+            .Some(b) => Tier { id: old[b].id, urls: want[a].clone(), at: old[b].at, next: old[b].next, busy: old[b].busy }
+            .None => Tier { id: e.id(), urls: want[a].clone(), at: 0u64, next: 0u64, busy: false }
+        }
+        e.torrents[i].plan.push(move tier)
+    }
+}
+
+fn Engine.start(mut e: Engine, i: u64, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    if e.torrents[i].running { return }
+    e.torrents[i].running = true
+    e.torrents[i].error = ""
+    e.torrents[i].epoch += 1u64
+    e.torrents[i].started = []
+    e.torrents[i].completed = []
+    e.torrents[i].plan = []
+    e.torrents[i].next_lsd = 0u64
+    e.torrents[i].rev += 1u64
+    for k in 0u64..e.torrents[i].known.len() { e.torrents[i].known[k].tried = 0u64 }
+    e.replan(i)
+    e.reannounce(i)
+    e.dirty = true
+    e.know_nodes(i, now)
+    if e.torrents[i].meta.is_none() { e.torrents[i].status = .Metadata }
+    else if e.torrents[i].ready { e.refresh(i) }
+    else { e.initialize(i, now) }
+}
+
+/// Greets the DHT nodes a torrent names.
+fn Engine.know_nodes(mut e: Engine, i: u64, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    if !e.online || e.torrents[i].private() { return }
+    let nodes: Vec<(str, u16)> = match e.torrents[i].meta {
+        .Some(m) => m.nodes.clone()
+        .None => return
+    }
+    for k in 0u64..nodes.len() {
+        let (host, port) = nodes[k].clone()
+        match ht.util.Addr.parse(host, port) {
+            .Some(a) => e.dht.ping(a, now)
+            .None => if e.names.len() < 32u64 { e.names.push((ht.os.dns_begin(host), port)) }
+        }
+    }
+}
+
+/// Stops a torrent's traffic. "Stop" and "Pause" differ only in what the list says, as before.
+fn Engine.pause(mut e: Engine, i: u64, stopped: bool, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let was = e.torrents[i].running
+    e.halt(i, now)
+    e.torrents[i].status = if stopped { .Stopped } else { .Paused }
+    e.torrents[i].error = ""
+    if was { e.checkpoint(i) }
+}
+
+fn Engine.halt(mut e: Engine, i: u64, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let was = e.torrents[i].running
+    e.torrents[i].running = false
+    e.torrents[i].epoch += 1u64
+    e.torrents[i].seeded_before = e.torrents[i].seeded_ms(now)
+    e.torrents[i].seeding_since = 0u64
+    e.torrents[i].down_speed = 0u64
+    e.torrents[i].up_speed = 0u64
+    let uid = e.torrents[i].uid
+    e.dht.forget(uid)
+    for s in 0u64..e.peers.len() { if e.peers[s].alive && e.peers[s].torrent == uid { e.close_peer(s) } }
+    e.torrents[i].active = []
+    for p in 0u64..e.torrents[i].slot.len() { if e.torrents[i].slot[p] >= 0i32 { e.torrents[i].slot[p] = NO_SLOT } }
+    if !e.torrents[i].ready {
+        // A check that was running starts over next time.
+        e.torrents[i].data += 1u64
+        e.torrents[i].check_out = 0u64
+    }
+    e.close_files(uid)
+    e.dirty = true
+    if !was { return }
+    for k in 0u64..e.torrents[i].started.len() {
+        let url = e.torrents[i].started[k].clone()
+        e.announce(i, 0u64, url, ht.trackers.STOPPED)
+    }
+}
+
+fn Engine.fail_torrent(mut e: Engine, i: u64, message: str, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    if !e.torrents[i].running { return }
+    e.halt(i, now)
+    e.torrents[i].status = .Error
+    e.torrents[i].error = message.clone()
+}
+
+fn Engine.recheck(mut e: Engine, i: u64, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    if e.torrents[i].meta.is_none() {
+        e.errors.push("Torrent metadata is not available yet")
+        return
+    }
+    e.halt(i, now)
+    e.torrents[i].ready = false
+    e.torrents[i].data += 1u64
+    e.torrents[i].check_out = 0u64
+    std.sys.Fs.remove(e.resume_file(i)) ?? ()
+    e.start(i, now)
+    e.save(now)
+}
+
+fn Engine.remove(mut e: Engine, i: u64, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let id = e.torrents[i].hash.to_hex()
+    e.halt(i, now)
+    let uid = e.torrents[i].uid
+    for c in 0u64..e.conns.len() { if e.conns[c].alive && e.conns[c].torrent == uid { e.close_conn(c) } }
+    ht.util.drop_at(mut e.torrents, i)
+    e.save(now)
+    // Only our own copies; the downloaded files stay.
+    std.sys.Fs.remove("${e.dir}\\$id.torrent") ?? ()
+    std.sys.Fs.remove("${e.dir}\\$id.resume") ?? ()
+}
+
+fn Engine.resume_file(e: Engine, i: u64) -> str { "${e.dir}\\${e.torrents[i].hash.to_hex()}.resume" }
+
+/// Finds out which pieces are on disk: from the resume file when nothing changed since, else by checking them all.
+fn Engine.initialize(mut e: Engine, i: u64, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    e.torrents[i].status = .Initializing
+    e.torrents[i].ready = false
+    e.torrents[i].check_next = 0u64
+    e.torrents[i].check_out = 0u64
+    let file = e.resume_file(i)
+    let root = e.torrents[i].root.clone()
+    let problem = ""
+    let n = 0u64
+    let resumed: Option<Vec<bool>> = .None
+    if e.torrents[i].meta is .Some(m) {
+        n = m.num_pieces.to_u64()
+        let made = try { ht.storage.create_empty_files(root, m)?; true } catch { _ => false }
+        if !made { problem = "Could not create files in $root" } else { resumed = ht.storage.load_resume(file, root, m) }
+    }
+    e.torrents[i].have = Vec.filled<bool>(n, false)
+    e.torrents[i].slot = Vec.filled<i32>(n, NO_SLOT)
+    e.torrents[i].active = []
+    e.torrents[i].retry = []
+    e.torrents[i].urgent = []
+    if !problem.is_empty() {
+        e.fail_torrent(i, problem, now)
+        return
+    }
+    if resumed is .Some(have) {
+        e.torrents[i].have = have.clone()
+        e.checked(i)
+    } else if n == 0u64 { e.checked(i) }
+}
+
+/// Every piece's state is known: count them, tell the peers, and start.
+fn Engine.checked(mut e: Engine, i: u64) {
+    e.torrents[i].ready = true
+    e.torrents[i].resume_dirty = true
+    e.select(i)
+    e.torrents[i].next_dht = 0u64
+    e.refresh(i)
+    let uid = e.torrents[i].uid
+    for s in 0u64..e.peers.len() { if e.peers[s].alive && e.peers[s].shaken && e.peers[s].torrent == uid { e.metadata_ready(s, i) } }
+}
+
+/// Works out the needed pieces from the chosen files, and the sums that depend on them.
+fn Engine.select(mut e: Engine, i: u64) {
+    let n = e.torrents[i].have.len()
+    let needed = Vec.filled<bool>(n, false)
+    let (have_bytes, sel_bytes, sel_have) = (0u64, 0u64, 0u64)
+    if e.torrents[i].meta is .Some(m) {
+        for f in 0u64..m.files.len() {
+            let on = match e.torrents[i].only {
+                .Some(list) => list.contains(f)
+                .None => true
+            }
+            if !on || m.files[f].padding { continue }
+            if m.file_pieces(f) is .Some(span) {
+                let (a, b) = span
+                for p in a.to_u64()..(b.to_u64() + 1u64) { needed[p] = true }
+            }
+        }
+        for p in 0u64..n {
+            let size = m.piece_size(p.to_u32()).to_u64()
+            if e.torrents[i].have[p] { have_bytes += size }
+            if needed[p] {
+                sel_bytes += size
+                if e.torrents[i].have[p] { sel_have += size }
+            }
+        }
+    }
+    e.torrents[i].needed = move needed
+    e.torrents[i].have_bytes = have_bytes
+    e.torrents[i].sel_bytes = sel_bytes
+    e.torrents[i].sel_have = sel_have
+    e.torrents[i].cursor = 0u64
+    e.torrents[i].rev += 1u64
+}
+
+/// Chooses files by their flags; no flags, or all of them on, means every file.
+fn Engine.select_files(mut e: Engine, i: u64, only: Option<Vec<u64>>) {
+    e.torrents[i].only = only.clone()
+    if e.torrents[i].ready {
+        e.select(i)
+        e.refresh(i)
+    }
+    e.dirty = true
+}
+
+/// Sets the status that follows from what is on disk.
+fn Engine.refresh(mut e: Engine, i: u64) {
+    if !e.torrents[i].running || !e.torrents[i].ready { return }
+    let before = e.torrents[i].status
+    e.torrents[i].status = if e.torrents[i].complete() { .Seeding } else if e.torrents[i].finished() { .Finished } else { .Downloading }
+    if e.torrents[i].status == Status.Seeding && before != Status.Seeding {
+        // Tell the trackers that the download is complete.
+        for k in 0u64..e.torrents[i].plan.len() { e.torrents[i].plan[k].next = 0u64 }
+    }
+}
+
+// ---- The session file: HTorrent 2.0's own format, so the list carries over in both directions ----
+
+fn Engine.checkpoint(mut e: Engine, i: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    if !e.torrents[i].ready || !e.torrents[i].resume_dirty { return }
+    let file = e.resume_file(i)
+    let saved = match e.torrents[i].meta {
+        .Some(m) => ht.storage.save_resume(file, e.torrents[i].root, m, e.torrents[i].have)
+        .None => true
+    }
+    if saved { e.torrents[i].resume_dirty = false }
+}
+
+fn Engine.save(mut e: Engine, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    e.saved = now
+    for i in 0u64..e.torrents.len() { e.checkpoint(i) }
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_byte('l')
+    for i in 0u64..e.torrents.len() {
+        b.push_byte('d')
+        ht.bencode.push_str(mut b, "downloaded")
+        ht.bencode.push_int(mut b, e.torrents[i].down.to_i64())
+        ht.bencode.push_str(mut b, "files")
+        b.push_byte('l')
+        match e.torrents[i].only {
+            .Some(list) => for k in 0u64..list.len() { ht.bencode.push_int(mut b, list[k].to_i64()) }
+            .None => ht.bencode.push_int(mut b, -1i64)
+        }
+        b.push_byte('e')
+        ht.bencode.push_str(mut b, "hash")
+        ht.bencode.push_bytes(mut b, e.torrents[i].hash.bytes)
+        ht.bencode.push_str(mut b, "magnet")
+        ht.bencode.push_str(mut b, e.torrents[i].magnet)
+        ht.bencode.push_str(mut b, "name")
+        ht.bencode.push_str(mut b, e.torrents[i].name)
+        ht.bencode.push_str(mut b, "output")
+        ht.bencode.push_str(mut b, e.torrents[i].root)
+        ht.bencode.push_str(mut b, "running")
+        ht.bencode.push_int(mut b, if e.torrents[i].running { 1i64 } else { 0i64 })
+        ht.bencode.push_str(mut b, "seeded")
+        ht.bencode.push_int(mut b, e.torrents[i].seeded_ms(now).to_i64())
+        ht.bencode.push_str(mut b, "status")
+        ht.bencode.push_str(mut b, e.torrents[i].status.name())
+        ht.bencode.push_str(mut b, "trackers")
+        b.push_byte('l')
+        for k in 0u64..e.torrents[i].user_trackers.len() { ht.bencode.push_str(mut b, e.torrents[i].user_trackers[k]) }
+        b.push_byte('e')
+        ht.bencode.push_str(mut b, "uploaded")
+        ht.bencode.push_int(mut b, e.torrents[i].up.to_i64())
+        b.push_byte('e')
+    }
+    b.push_byte('e')
+    if ht.util.save_file("${e.dir}\\session.bencode", std.bytes.Bytes.into_vec(move b)) { e.dirty = false }
+}
+
+priv fn text_at(row: ht.bencode.Node, key: str) -> str {
+    match row.dict_get(key) {
+        .Some(n) => match n.as_bytes() {
+            .Some(b) => std.text.from_utf8_lossy(b)
+            .None => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn number_at(row: ht.bencode.Node, key: str) -> u64 {
+    match row.dict_get(key) {
+        .Some(n) => std.num.max(n.as_int() ?? 0i64, 0i64).to_u64()
+        .None => 0u64
+    }
+}
+
+fn Engine.restore(mut e: Engine, resume: bool, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let file = "${e.dir}\\session.bencode"
+    if !(std.sys.Fs.exists(file) ?? false) { return }
+    let raw = std.sys.Fs.read(file) ?? []
+    let parsed: Option<ht.bencode.Node> = try { .Some(ht.bencode.parse(raw)?) } catch { _ => .None }
+    let starts: Vec<u64> = []
+    let good = false
+    if parsed is .Some(root) {
+        if root.value is .List(rows) {
+            good = true
+            for k in 0u64..rows.len() {
+                if e.restore_row(rows[k]) {
+                    let i = e.torrents.len() - 1u64
+                    if number_at(rows[k], "running") == 1u64 && resume { starts.push(i) }
+                    else if text_at(rows[k], "status") == "STOPPED" { e.torrents[i].status = .Stopped }
+                } else { good = false }
+            }
+        }
+    }
+    if !good {
+        // Never lose the list: what couldn't be read stays beside the new one.
+        let _ = ht.util.save_file("$file.damaged", raw)
+        e.errors.push("Part of the torrent list could not be read. A copy was kept in $file.damaged")
+    }
+    for k in 0u64..starts.len() { e.start(starts[k], now) }
+}
+
+fn Engine.restore_row(mut e: Engine, row: ht.bencode.Node) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let hash = match row.dict_get("hash") {
+        .Some(n) => match n.as_bytes() {
+            .Some(b) => if b.len() == 20u64 { ht.util.InfoHash { bytes: ht.util.hash_at(b, 0u64) } } else { return false }
+            .None => return false
+        }
+        .None => return false
+    }
+    if e.find(hash.to_hex()).is_some() { return true }
+    let output = text_at(row, "output")
+    if output.is_empty() { return false }
+    let magnet = text_at(row, "magnet")
+    let data = std.sys.Fs.read("${e.dir}\\${hash.to_hex()}.torrent") ?? []
+    let meta: Option<ht.metainfo.Metainfo> = if data.is_empty() { .None } else { try { .Some(ht.metainfo.parse_torrent(data)?) } catch { _ => .None } }
+    let tiers: Vec<Vec<str>> = []
+    let right = false
+    if meta is .Some(m) {
+        right = m.info_hash == hash
+        if right { tiers = m.tiers.clone() }
+    }
+    if !right {
+        meta = .None
+        let link: Option<ht.metainfo.Magnet> = try { .Some(ht.metainfo.parse_magnet(magnet)?) } catch { _ => .None }
+        if link is .Some(l) { for k in 0u64..l.trackers.len() { tiers.push([l.trackers[k].clone()]) } }
+    }
+    let only: Option<Vec<u64>> = .None
+    if row.dict_get("files") is .Some(files) {
+        if files.value is .List(list) {
+            let chosen: Vec<u64> = []
+            let all = false
+            for k in 0u64..list.len() {
+                let v = list[k].as_int() ?? -1i64
+                if v < 0i64 { all = true } else { chosen.push(v.to_u64()) }
+            }
+            if !all { only = .Some(chosen) }
+        }
+    }
+    let name = text_at(row, "name")
+    let uid = e.id()
+    let t = new_torrent(uid, hash, if name.is_empty() { hash.to_hex() } else { name }, tiers, output, magnet, move meta, only)
+    t.down = number_at(row, "downloaded")
+    t.up = number_at(row, "uploaded")
+    t.last_down = t.down
+    t.last_up = t.up
+    t.seeded_before = number_at(row, "seeded")
+    if row.dict_get("trackers") is .Some(own) {
+        if own.value is .List(list) {
+            for k in 0u64..list.len() { if list[k].as_bytes() is .Some(b) { t.user_trackers.push(std.text.from_utf8_lossy(b)) } }
+        }
+    }
+    e.torrents.push(move t)
+    true
+}
+
+// ---- Trackers and finding peers ----
+
+fn Engine.announce(mut e: Engine, i: u64, tier: u64, url: str, event: u8) {
+    let left = if e.torrents[i].meta.is_none() { 1u64 } else { ht.util.sat_sub(e.torrents[i].total(), e.torrents[i].have_bytes) }
+    e.trackers.start(ht.trackers.Announce {
+        torrent: e.torrents[i].uid, epoch: e.torrents[i].epoch, tier, url: url.clone(), event, hash: e.torrents[i].hash.bytes,
+        peer_id: e.peer_id, port: e.port, downloaded: e.torrents[i].down, uploaded: e.torrents[i].up, left,
+    })
+}
+
+fn Engine.announce_tier(mut e: Engine, i: u64, k: u64) {
+    let at = e.torrents[i].plan[k].at
+    let url = e.torrents[i].plan[k].urls[at].clone()
+    let event = if !e.torrents[i].started.contains(url) { ht.trackers.STARTED }
+        else if e.torrents[i].complete() && !e.torrents[i].completed.contains(url) { ht.trackers.COMPLETED }
+        else { ht.trackers.NONE }
+    let id = e.torrents[i].plan[k].id
+    e.torrents[i].plan[k].busy = true
+    e.announce(i, id, url, event)
+}
+
+fn Engine.tracker_result(mut e: Engine, o: ht.trackers.Outcome, now: u64) {
+    if o.event == ht.trackers.STOPPED { return }
+    let i = e.by_uid(o.torrent) ?? return
+    if e.torrents[i].epoch != o.epoch || !e.torrents[i].running { return }
+    let state = if o.error.is_empty() { "Working, ${o.peers.len()} peers" } else { "Not working: ${o.error}" }
+    e.torrents[i].states.insert(o.url.clone(), state)
+    let tier: Option<u64> = .None
+    for k in 0u64..e.torrents[i].plan.len() { if e.torrents[i].plan[k].id == o.tier { tier = .Some(k) } }
+    if o.error.is_empty() {
+        if !e.torrents[i].started.contains(o.url) { e.torrents[i].started.push(o.url.clone()) }
+        if e.torrents[i].complete() && o.event != ht.trackers.NONE && !e.torrents[i].completed.contains(o.url) { e.torrents[i].completed.push(o.url.clone()) }
+        for p in 0u64..o.peers.len() { e.offer(i, o.peers[p], TRACKER) }
+    }
+    let .Some(k) = tier else { return }
+    e.torrents[i].plan[k].busy = false
+    if o.error.is_empty() {
+        e.torrents[i].plan[k].at = 0u64
+        e.torrents[i].plan[k].next = now + o.interval_s * 1000u64
+    } else if e.torrents[i].plan[k].at + 1u64 < e.torrents[i].plan[k].urls.len() {
+        e.torrents[i].plan[k].at += 1u64
+        e.announce_tier(i, k)
+    } else {
+        e.torrents[i].plan[k].at = 0u64
+        e.torrents[i].plan[k].next = now + 60000u64
+    }
+}
+
+/// Remembers a peer to connect to.
+fn Engine.offer(mut e: Engine, i: u64, a: ht.util.Addr, source: u8) {
+    if !a.usable() || e.block.blocks(a) || e.torrents[i].banned.contains(ht.util.Addr { port: 0u16, ..a }) { return }
+    if e.torrents[i].private() && source != TRACKER && source != MANUAL { return }
+    let at = e.torrents[i].known_at.get(a) ?? 0u64
+    if at > 0u64 {
+        if source == TRACKER { e.torrents[i].known[at - 1u64].source = TRACKER }
+        return
+    }
+    if e.torrents[i].known.len() >= 2000u64 { return }
+    e.torrents[i].known.push(Known { addr: a, source, tried: 0u64, seed: false })
+    let n = e.torrents[i].known.len()
+    e.torrents[i].known_at.insert(a, n)
+}
+
+fn Engine.dial(mut e: Engine, i: u64, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let uid = e.torrents[i].uid
+    let limit = if e.torrents[i].meta.is_none() { 4u64 } else { 32u64 }
+    let busy = 0u64
+    let half_open = 0u64
+    for s in 0u64..e.peers.len() {
+        if !e.peers[s].alive { continue }
+        if e.peers[s].torrent == uid { busy += 1u64 }
+        if e.peers[s].connecting { half_open += 1u64 }
+    }
+    let done = e.torrents[i].finished() && e.torrents[i].urgent.is_empty()
+    // Never tried first, then the ones waiting longest.
+    while busy < limit && half_open < 128u64 {
+        let best: Option<u64> = .None
+        for k in 0u64..e.torrents[i].known.len() {
+            let tried = e.torrents[i].known[k].tried
+            if tried != 0u64 && now < tried + 60000u64 { continue }
+            if done && e.torrents[i].known[k].seed { continue }
+            if best is .Some(b) { if e.torrents[i].known[b].tried <= tried { continue } }
+            best = .Some(k)
+            if tried == 0u64 { break }
+        }
+        let .Some(k) = best else { return }
+        e.torrents[i].known[k].tried = now
+        let a = e.torrents[i].known[k].addr
+        let source = e.torrents[i].known[k].source
+        let connected = false
+        for s in 0u64..e.peers.len() { if e.peers[s].alive && e.peers[s].torrent == uid && e.peers[s].addr == a { connected = true } }
+        if connected || e.block.blocks(a) { continue }
+        if e.connect(i, a, source, now) {
+            busy += 1u64
+            half_open += 1u64
+        }
+    }
+}
+
+/// Once a second for every running torrent.
+fn Engine.tick_torrent(mut e: Engine, i: u64, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let t_down = e.torrents[i].down
+    let t_up = e.torrents[i].up
+    let span = std.num.max(ht.util.sat_sub(now, e.ticked), 1u64)
+    e.torrents[i].down_speed = ht.util.sat_sub(t_down, e.torrents[i].last_down) * 1000u64 / span
+    e.torrents[i].up_speed = ht.util.sat_sub(t_up, e.torrents[i].last_up) * 1000u64 / span
+    e.torrents[i].last_down = t_down
+    e.torrents[i].last_up = t_up
+    if !e.torrents[i].running || e.torrents[i].status == Status.Initializing { return }
+    e.refresh(i)
+    let status = e.torrents[i].status
+    if status == Status.Seeding || status == Status.Finished {
+        if e.torrents[i].seeding_since == 0u64 { e.torrents[i].seeding_since = now }
+        // The seeding limits: stop once either is reached, unless the user started it again past them.
+        if !e.torrents[i].ignore_limit && e.limit_reached(i, now) {
+            e.pause(i, true, now)
+            e.save(now)
+            return
+        }
+    } else if e.torrents[i].seeding_since > 0u64 {
+        e.torrents[i].seeded_before = e.torrents[i].seeded_ms(now)
+        e.torrents[i].seeding_since = 0u64
+    }
+    let hash = e.torrents[i].hash
+    let public = !e.torrents[i].private()
+    if e.online && public && now >= e.torrents[i].next_dht {
+        let uid = e.torrents[i].uid
+        let port = e.port
+        if e.dht.find_peers(hash.bytes, uid, port, now) { e.torrents[i].next_dht = now + 60000u64 }
+    }
+    if e.online && public && e.torrents[i].meta.is_some() && now >= e.torrents[i].next_lsd {
+        e.torrents[i].next_lsd = now + 300000u64
+        ht.net.lsd_send(e.lsd4, false, ht.local.lsd_message(hash, e.port, e.cookie, false))
+        ht.net.lsd_send(e.lsd6, true, ht.local.lsd_message(hash, e.port, e.cookie, true))
+    }
+    for k in 0u64..e.torrents[i].plan.len() {
+        if !e.torrents[i].plan[k].busy && now >= e.torrents[i].plan[k].next { e.announce_tier(i, k) }
+    }
+    e.dial(i, now)
+}
+
+fn Engine.limit_reached(e: Engine, i: u64, now: u64) -> bool {
+    (e.opts.seed_ratio > 0.0 && e.torrents[i].ratio() >= e.opts.seed_ratio)
+        || (e.opts.seed_minutes > 0u64 && e.torrents[i].seeded_ms(now) >= e.opts.seed_minutes * 60000u64)
+}
+
+// ---- The disk workers ----
+
+/// Queues the next pieces of a check, a few at a time.
+fn Engine.feed_check(mut e: Engine, i: u64) {
+    if !e.torrents[i].running || e.torrents[i].ready || e.torrents[i].status != Status.Initializing { return }
+    while e.torrents[i].check_out < 6u64 && e.torrents[i].check_next < e.torrents[i].have.len() && e.writing < 48u64 {
+        let p = e.torrents[i].check_next.to_u32()
+        e.torrents[i].check_next += 1u64
+        e.torrents[i].check_out += 1u64
+        let buf = e.take_buf(0u64)
+        e.push_job(i, p, .Check, move buf)
+    }
+}
+
+fn Engine.push_job(mut e: Engine, i: u64, piece: u32, move kind: ht.storage.JobKind, move buf: std.bytes.Bytes) {
+    let made: Option<ht.storage.Job> = match e.torrents[i].meta {
+        .Some(m) => .Some(ht.storage.Job {
+            kind: move kind, torrent: e.torrents[i].uid, epoch: e.torrents[i].data, piece, len: m.piece_size(piece).to_u64(),
+            hash: m.piece_hash(piece), root: e.torrents[i].root.clone(), parts: ht.storage.parts_of(m, piece), buf: move buf,
+        })
+        .None => .None
+    }
+    if move made is .Some(j) {
+        e.jobs.push(move j)
+        e.writing += 1u64
+    }
+}
+
+fn Engine.take_buf(mut e: Engine, len: u64) -> std.bytes.Bytes {
+    let b = e.pool.pop() ?? std.bytes.Bytes.new()
+    b.clear()
+    if len > 0u64 { b.resize(len, 0u8) }
+    b
+}
+
+fn Engine.give_buf(mut e: Engine, move b: std.bytes.Bytes) {
+    if e.pool.len() < 8u64 && b.cap() <= 8388608u64 { e.pool.push(move b) }
+}
+
+fn Engine.job_done(mut e: Engine, move d: ht.storage.Done, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let ht.storage.Done { check, torrent, epoch, piece, hash_ok, disk_error, buf } = move d
+    e.give_buf(move buf)
+    e.writing = ht.util.sat_sub(e.writing, 1u64)
+    let i = e.by_uid(torrent) ?? return
+    if e.torrents[i].data != epoch { return }
+    let p = piece.to_u64()
+    if check {
+        e.torrents[i].check_out = ht.util.sat_sub(e.torrents[i].check_out, 1u64)
+        if hash_ok { e.torrents[i].have[p] = true }
+        if e.torrents[i].check_out == 0u64 && e.torrents[i].check_next >= e.torrents[i].have.len() { e.checked(i) }
+        return
+    }
+    e.torrents[i].slot[p] = NO_SLOT
+    e.torrents[i].rev += 1u64
+    if !disk_error.is_empty() {
+        e.fail_torrent(i, disk_error, now)
+        return
+    }
+    let from: Vec<u64> = []
+    for k in 0u64..e.senders.len() { if e.senders[k].0 == torrent && e.senders[k].1 == piece { from = e.senders[k].2.clone() } }
+    e.senders.retain({ s => s.0 != torrent || s.1 != piece })
+    e.torrents[i].retry.retain({ r => r.0 != piece })
+    if !hash_ok {
+        e.bad_piece(i, piece, from)
+        return
+    }
+    if e.torrents[i].have[p] { return }
+    e.torrents[i].have[p] = true
+    e.torrents[i].resume_dirty = true
+    e.dirty = true
+    let size = match e.torrents[i].meta {
+        .Some(m) => m.piece_size(piece).to_u64()
+        .None => 0u64
+    }
+    e.torrents[i].have_bytes += size
+    if e.torrents[i].needed[p] { e.torrents[i].sel_have += size }
+    let uid = e.torrents[i].uid
+    for s in 0u64..e.peers.len() {
+        if e.peers[s].alive && e.peers[s].shaken && e.peers[s].torrent == uid && e.peers[s].told { ht.wire.write_have(mut e.peers[s].outbox, piece) }
+    }
+    e.refresh(i)
+}
+
+/// A piece failed its check. One sender alone is to blame and is banned; of several, one gets to send it all again.
+fn Engine.bad_piece(mut e: Engine, i: u64, piece: u32, from: Vec<u64>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    if from.len() == 1u64 {
+        for s in 0u64..e.peers.len() { if e.peers[s].alive && e.peers[s].id == from[0u64] { e.ban(s, i) } }
+        return
+    }
+    for k in 0u64..from.len() {
+        for s in 0u64..e.peers.len() {
+            if e.peers[s].alive && e.peers[s].id == from[k] {
+                e.torrents[i].retry.push((piece, from[k]))
+                return
+            }
+        }
+    }
+}
+
+fn Engine.ban(mut e: Engine, s: u64, i: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let a = ht.util.Addr { port: 0u16, ..e.peers[s].addr }
+    e.torrents[i].banned.push(a)
+    e.torrents[i].known.retain({ k => k.addr.hi != a.hi || k.addr.lo != a.lo })
+    e.torrents[i].known_at.clear()
+    for k in 0u64..e.torrents[i].known.len() { e.torrents[i].known_at.insert(e.torrents[i].known[k].addr, k + 1u64) }
+    e.close_peer(s)
+}
+
+// ---- Reading files for uploads and streams ----
+
+/// Adds `len` bytes of the torrent from `offset` to `out`; false when they can't be read.
+fn Engine.read_block(mut e: Engine, i: u64, offset: u64, len: u64, mut out: std.bytes.Bytes, now: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let parts: Vec<ht.metainfo.Part> = match e.torrents[i].meta {
+        .Some(m) => m.parts(offset, len)
+        .None => return false
+    }
+    let start = out.len()
+    out.resize(start + len, 0u8)
+    for k in 0u64..parts.len() {
+        let part = parts[k]
+        let fd = e.open_file(i, part.file, now)
+        if fd == -2i32 { continue }
+        if fd < 0i32 {
+            out.truncate(start)
+            return false
+        }
+        let f = std.os.from_raw(fd)
+        let from = start + part.piece_offset
+        let ok = ht.storage.read_exact(f, mut out.slice_mut(from, from + part.len), part.file_offset)
+        let _ = std.os.into_raw(move f)
+        if !ok {
+            out.truncate(start)
+            return false
+        }
+    }
+    true
+}
+
+/// The file's descriptor, kept open for a few seconds; -2 for padding and -1 when it can't be opened.
+fn Engine.open_file(mut e: Engine, i: u64, file: u64, now: u64) -> i32 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let uid = e.torrents[i].uid
+    for k in 0u64..e.files.len() {
+        if e.files[k].torrent == uid && e.files[k].file == file {
+            e.files[k].used = now
+            return e.files[k].fd
+        }
+    }
+    let (path, padding) = match e.torrents[i].meta {
+        .Some(m) => (m.files[file].path.clone(), m.files[file].padding)
+        .None => return -1i32
+    }
+    if padding { return -2i32 }
+    let opened = ht.storage.open_read(e.torrents[i].root, path)
+    let .Some(f) = move opened else { return -1i32 }
+    let fd = std.os.into_raw(move f)
+    if e.files.len() >= 32u64 {
+        let oldest = 0u64
+        for k in 1u64..e.files.len() { if e.files[k].used < e.files[oldest].used { oldest = k } }
+        close_file(e.files[oldest].fd)
+        let _ = e.files.swap_remove(oldest) ?? OpenFile { torrent: 0u64, file: 0u64, fd: -1i32, used: 0u64 }
+    }
+    e.files.push(OpenFile { torrent: uid, file, fd, used: now })
+    fd
+}
+
+priv fn close_file(fd: i32) needs { std.sys.Fs } { if fd >= 0i32 { std.sys.Fs.close_quiet(std.os.from_raw(fd)) } }
+
+fn Engine.close_files(mut e: Engine, uid: u64) needs { std.sys.Fs } {
+    for k in 0u64..e.files.len() { if e.files[k].torrent == uid { close_file(e.files[k].fd) } }
+    e.files.retain({ f => f.torrent != uid })
+}
+
+fn Engine.close_idle_files(mut e: Engine, now: u64) needs { std.sys.Fs } {
+    for k in 0u64..e.files.len() { if now > e.files[k].used + 5000u64 { close_file(e.files[k].fd) } }
+    e.files.retain({ f => now <= f.used + 5000u64 })
+}
+
+// ---- Commands and the view ----
+
+fn Engine.run(mut e: Engine, c: Cmd, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    e.changed = true
+    match c {
+        .AddTorrent { data, root, start } => try { let _ = e.add_torrent(data, root, start, now)? } catch { err => e.errors.push(err.message.clone()) }
+        .AddMagnet { link, root, start } => try { let _ = e.add_magnet(link, root, start, now)? } catch { err => e.errors.push(err.message.clone()) }
+        .Start(id) => if e.find(id) is .Some(i) { e.user_start(i, now) }
+        .Pause(id) => if e.find(id) is .Some(i) { e.pause(i, false, now) }
+        .Stop(id) => if e.find(id) is .Some(i) { e.pause(i, true, now) }
+        .StartAll => for i in 0u64..e.torrents.len() { e.user_start(i, now) }
+        .PauseAll => for i in 0u64..e.torrents.len() { e.pause(i, false, now) }
+        .StopAll => for i in 0u64..e.torrents.len() { e.pause(i, true, now) }
+        .Recheck(id) => if e.find(id) is .Some(i) { e.recheck(i, now) }
+        .Remove(id) => if e.find(id) is .Some(i) { e.remove(i, now) }
+        .Select { id, on } => if e.find(id) is .Some(i) {
+            let chosen: Vec<u64> = []
+            for k in 0u64..on.len() { if on[k] { chosen.push(k) } }
+            let all = chosen.len() == on.len()
+            e.select_files(i, if all { Option<Vec<u64>>.None } else { .Some(chosen) })
+        }
+        .AddTrackers { id, urls } => if e.find(id) is .Some(i) { let _ = e.add_trackers(i, urls) }
+        .Reannounce(id) => if e.find(id) is .Some(i) { e.reannounce(i) }
+        .AddPeer { id, addr } => if e.find(id) is .Some(i) { e.offer(i, addr, MANUAL) }
+        .Watch(id) => e.watch = id.clone()
+        .Set(o) => e.set_options(o)
+        .DefaultRoot(p) => e.root = p.clone()
+        .Block(b) => e.set_blocklist(b)
+        .Quit => e.quit = true
+    }
+    if e.dirty { e.save(now) }
+}
+
+/// Starting a torrent that reached a seeding limit lets it seed on until it is paused.
+fn Engine.user_start(mut e: Engine, i: u64, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    e.torrents[i].ignore_limit = e.limit_reached(i, now)
+    e.start(i, now)
+}
+
+fn Engine.set_options(mut e: Engine, o: Options) {
+    let extra = e.opts.extra != o.extra
+    e.opts = Options { down: o.down, up: o.up, seed_ratio: o.seed_ratio, seed_minutes: o.seed_minutes, extra: o.extra.clone() }
+    e.down_tokens = 0u64
+    e.up_tokens = 0u64
+    if extra { for i in 0u64..e.torrents.len() { if e.torrents[i].running { e.replan(i) } } }
+}
+
+fn Engine.set_blocklist(mut e: Engine, b: ht.blocklist.Blocklist) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    e.block = b.clone()
+    for s in 0u64..e.peers.len() { if e.peers[s].alive && e.block.blocks(e.peers[s].addr) { e.close_peer(s) } }
+}
+
+fn Engine.row(e: Engine, i: u64, now: u64) -> Row {
+    let peers = 0u64
+    for s in 0u64..e.peers.len() { if e.peers[s].alive && e.peers[s].shaken && e.peers[s].torrent == e.torrents[i].uid { peers += 1u64 } }
+    let progress = if !e.torrents[i].ready { 0.0 } else if e.torrents[i].sel_bytes == 0u64 { 100.0 }
+        else { e.torrents[i].sel_have.to_f64() * 100.0 / e.torrents[i].sel_bytes.to_f64() }
+    let urls: Vec<str> = []
+    for a in 0u64..e.torrents[i].tiers.len() {
+        for b in 0u64..e.torrents[i].tiers[a].len() { if urls.len() < 20u64 { urls.push(e.torrents[i].tiers[a][b].clone()) } }
+    }
+    for a in 0u64..e.torrents[i].user_trackers.len() { if urls.len() < 20u64 { urls.push(e.torrents[i].user_trackers[a].clone()) } }
+    Row {
+        id: e.torrents[i].hash.to_hex(), name: e.torrents[i].name.clone(), status: e.torrents[i].status, progress,
+        down: e.torrents[i].down, up: e.torrents[i].up, down_speed: e.torrents[i].down_speed, up_speed: e.torrents[i].up_speed, peers,
+        error: e.torrents[i].error.clone(), root: e.torrents[i].root.clone(), ratio: e.torrents[i].ratio(),
+        seeded_s: e.torrents[i].seeded_ms(now) / 1000u64, magnet: ht.metainfo.magnet_link(e.torrents[i].hash, e.torrents[i].name, urls),
+    }
+}
+
+fn Engine.detail(e: Engine, i: u64) -> Detail {
+    let d = Detail { id: e.torrents[i].hash.to_hex(), private: e.torrents[i].private() }
+    if e.torrents[i].meta is .Some(m) {
+        d.ready = true
+        for f in 0u64..m.files.len() {
+            let on = match e.torrents[i].only {
+                .Some(list) => list.contains(f)
+                .None => true
+            }
+            d.files.push(FileRow { path: m.files[f].path.clone(), size: m.files[f].size, on, pad: m.files[f].padding })
+        }
+    }
+    let own: Vec<str> = []
+    for a in 0u64..e.torrents[i].tiers.len() { for b in 0u64..e.torrents[i].tiers[a].len() { own.push(e.torrents[i].tiers[a][b].clone()) } }
+    for k in 0u64..own.len() { d.trackers.push(TrackerRow { url: own[k].clone(), added: false, state: e.torrents[i].states.get(own[k]) ?? "" }) }
+    for k in 0u64..e.torrents[i].user_trackers.len() {
+        let u = e.torrents[i].user_trackers[k].clone()
+        d.trackers.push(TrackerRow { url: u.clone(), added: false, state: e.torrents[i].states.get(u) ?? "" })
+    }
+    if !d.private {
+        for k in 0u64..e.opts.extra.len() {
+            let u = e.opts.extra[k].clone()
+            if own.contains(u) || e.torrents[i].user_trackers.contains(u) { continue }
+            d.trackers.push(TrackerRow { url: u.clone(), added: true, state: e.torrents[i].states.get(u) ?? "" })
+        }
+    }
+    for s in 0u64..e.peers.len() {
+        if e.peers[s].alive && e.peers[s].shaken && e.peers[s].torrent == e.torrents[i].uid {
+            d.peers.push("${e.peers[s].addr.text()}  (${SOURCES[e.peers[s].source.to_u64()]})")
+        }
+    }
+    d.peers.sort()
+    d
+}
+
+fn Engine.view(e: Engine, now: u64) -> View {
+    let v = View { nodes: e.dht.node_count(), port: e.port, dht_port: e.dht.port, api_port: e.api_port, ranges: e.block.len(), ready: true }
+    for i in 0u64..e.torrents.len() {
+        v.rows.push(e.row(i, now))
+        if v.rows[i].id == e.watch { v.detail = e.detail(i) }
+    }
+    v
+}
+
+
+fn Engine.publish(mut e: Engine, board: std.sync.Shared<std.sync.Mutex<View>>, now: u64, done: bool) {
+    let v = e.view(now)
+    v.done = done
+    let errors = std.mem.replace(mut e.errors, [])
+    std.sync.Shared.with_mutex(board, { mut b =>
+        let waiting = std.mem.replace(mut b.errors, [])
+        for k in 0u64..errors.len() { if waiting.len() < 20u64 { waiting.push(errors[k].clone()) } }
+        v.errors = move waiting
+        b = move v
+    })
+}
+
+// ---- The loop ----
+
+pub fn Engine.open(s: Setup) -> Engine needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let now = mono_ms()
+    std.sys.Fs.make_dir_all(s.dir) ?? ()
+    let any4 = if s.online { ht.util.Addr.v4(0u32, s.port) } else { ht.util.Addr.v4(0x7f000001u32, s.port) }
+    let (listen4, port) = ht.net.listen(any4, true)
+    let (listen6, _p6) = if s.online { ht.net.listen(ht.util.Addr { hi: 0u64, lo: 0u64, port, v6: true }, false) } else { (-1i32, 0u16) }
+    let (api, api_port) = ht.net.listen(ht.util.Addr.v4(0x7f000001u32, 0u16), false)
+    let peer_id: [u8; 20] = [0u8; 20]
+    let prefix = b"-HT2000-"
+    let rest = ht.dht.random(12u64)
+    for k in 0u64..8u64 { peer_id[k] = prefix[k] }
+    for k in 0u64..12u64 { peer_id[8u64 + k] = rest[k] }
+    let dht = if s.online { ht.dht.Dht.open("${s.dir}\\dht.bencode", now) } else { ht.dht.Dht.off() }
+    let dht_port = dht.port
+    let e = Engine {
+        dir: s.dir.clone(), root: s.root.clone(), peer_id, port, api_port, listen4, listen6, api, online: s.online,
+        opts: Options { down: s.options.down, up: s.options.up, seed_ratio: s.options.seed_ratio, seed_minutes: s.options.seed_minutes, extra: s.options.extra.clone() },
+        block: ht.blocklist.Blocklist.empty(), torrents: [], peers: [], conns: [], next_id: 1u64, dht: move dht,
+        trackers: ht.trackers.Client.open(), lsd4: if s.online { ht.net.lsd_open(false) } else { -1i32 },
+        lsd6: if s.online { ht.net.lsd_open(true) } else { -1i32 },
+        ports: ht.local.PortMap.open(port, dht_port, now), cookie: std.enc.hex_str(ht.dht.random(8u64)), names: [], boot: [],
+        down_tokens: 0u64, up_tokens: 0u64, refilled: now, pool: [], jobs: [], senders: [], writing: 0u64, fresh: [], dead: [], files: [],
+        dirty: false, saved: now, ticked: now, watch: "", errors: [], changed: true, quit: false,
+    }
+    e.restore(s.resume, now)
+    e
+}
+
+const BURST: u64 = 262144u64
+
+/// Lets the limits' budgets grow with time.
+fn Engine.refill(mut e: Engine, now: u64) {
+    let span = std.num.min(ht.util.sat_sub(now, e.refilled), 1000u64)
+    if span == 0u64 { return }
+    e.refilled = now
+    e.down_tokens = std.num.min(e.down_tokens + e.opts.down * span / 1000u64, std.num.max(e.opts.down / 2u64, BURST))
+    e.up_tokens = std.num.min(e.up_tokens + e.opts.up * span / 1000u64, std.num.max(e.opts.up / 2u64, BURST))
+}
+
+/// Everything that happens by time rather than by a socket.
+fn Engine.turn(mut e: Engine, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    e.refill(now)
+    let results: Vec<ht.trackers.Outcome> = []
+    e.trackers.tick(now, mut results)
+    for k in 0u64..results.len() { e.tracker_result(results[k], now) }
+    if now >= e.ticked + 1000u64 {
+        for i in 0u64..e.torrents.len() { e.tick_torrent(i, now) }
+        if e.online {
+            e.dht.tick(now)
+            e.resolve_nodes(now)
+        }
+        e.close_idle_files(now)
+        for s in 0u64..e.peers.len() { if e.peers[s].alive { e.tick_peer(s, now) } }
+        e.ticked = now
+        e.changed = true
+        if (e.dirty || e.any_running()) && now >= e.saved + 10000u64 { e.save(now) }
+    }
+    if e.online { e.ports.tick(now) }
+    for i in 0u64..e.torrents.len() { e.feed_check(i) }
+    e.turn_conns(now)
+    e.serve_uploads(now)
+    for s in 0u64..e.peers.len() { if e.peers[s].alive && e.peers[s].shaken { e.request(s, now) } }
+}
+
+fn Engine.any_running(e: Engine) -> bool {
+    for i in 0u64..e.torrents.len() { if e.torrents[i].running { return true } }
+    false
+}
+
+fn Engine.resolve_nodes(mut e: Engine, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    if e.dht.want_bootstrap && e.boot.is_empty() {
+        e.dht.want_bootstrap = false
+        for k in 0u64..ht.dht.BOOTSTRAP.len() {
+            let (host, port) = ht.dht.BOOTSTRAP[k]
+            e.boot.push((ht.os.dns_begin(host), port))
+        }
+    }
+    let k = 0u64
+    while k < e.boot.len() {
+        let (h, port) = e.boot[k]
+        if ht.os.dns_poll(h, port) is .Some(found) {
+            e.dht.bootstrap(found, now)
+            ht.util.drop_at(mut e.boot, k)
+        } else { k += 1u64 }
+    }
+    k = 0u64
+    while k < e.names.len() {
+        let (h, port) = e.names[k]
+        if ht.os.dns_poll(h, port) is .Some(found) {
+            if !found.is_empty() { e.dht.ping(found[0u64], now) }
+            ht.util.drop_at(mut e.names, k)
+        } else { k += 1u64 }
+    }
+}
+
+fn Engine.datagrams(mut e: Engine, token: u64, mut buf: std.bytes.Bytes, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let fd = if token == UDP_DHT { e.dht.sock } else if token == UDP_TRACKER4 { e.trackers.sock4 } else if token == UDP_TRACKER6 { e.trackers.sock6 }
+        else if token == UDP_LSD4 { e.lsd4 } else if token == UDP_LSD6 { e.lsd6 } else { e.ports.sock }
+    let found: Vec<ht.dht.Found> = []
+    let results: Vec<ht.trackers.Outcome> = []
+    for _n in 0u64..64u64 {
+        let from = ht.net.recv_from(fd, mut buf) ?? break
+        if token == UDP_DHT { e.dht.receive(buf, from, now, mut found) }
+        else if token == UDP_TRACKER4 || token == UDP_TRACKER6 { e.trackers.receive(buf, from, now, mut results) }
+        else if token == UDP_SSDP { e.ports.receive(buf, from) }
+        else if ht.local.parse_lsd(buf, e.cookie) is .Some(hello) {
+            let (hashes, port) = hello
+            for k in 0u64..hashes.len() {
+                let i = e.find(hashes[k].to_hex()) ?? continue
+                if e.torrents[i].running && e.torrents[i].meta.is_some() && !e.torrents[i].private() { e.offer(i, ht.util.Addr { port, ..from }, LSD) }
+            }
+        }
+    }
+    for k in 0u64..found.len() {
+        let i = e.by_uid(found[k].torrent) ?? continue
+        if e.torrents[i].running && !e.torrents[i].private() { e.offer(i, found[k].addr, DHT) }
+    }
+    for k in 0u64..results.len() { e.tracker_result(results[k], now) }
+}
+
+/// How long the loop may sleep when nothing happens on a socket.
+fn Engine.patience(e: Engine) -> u64 {
+    for c in 0u64..e.conns.len() { if e.conns[c].alive { return 20u64 } }
+    let limited = e.opts.down > 0u64 || e.opts.up > 0u64
+    let peers = false
+    for s in 0u64..e.peers.len() { if e.peers[s].alive { peers = true } }
+    if peers && limited { return 20u64 }
+    if peers || !e.trackers.idle() { return 100u64 }
+    if e.any_running() { 250u64 } else { 500u64 }
+}
+
+priv fn poll_add(mut poll: std.sys.Poller, fd: i32, token: u64) needs { std.sys.Poll } {
+    if fd >= 0i32 { std.sys.Poll.register(mut poll, fd, std.sys.Token { raw: token }, std.sys.Interest.of(.Readable)) ?? () }
+}
+
+/// Applies the sockets opened and closed since the last wait, and asks for writability where data is left to send.
+fn Engine.sync_poll(mut e: Engine, mut poll: std.sys.Poller) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    for k in 0u64..e.dead.len() {
+        std.sys.Poll.deregister(mut poll, e.dead[k]) ?? ()
+        ht.net.close(e.dead[k])
+    }
+    e.dead = []
+    for k in 0u64..e.fresh.len() {
+        let (fd, token) = e.fresh[k]
+        poll_add(mut poll, fd, token)
+    }
+    e.fresh = []
+    for s in 0u64..e.peers.len() {
+        if !e.peers[s].alive { continue }
+        let want = e.peers[s].connecting || !e.peers[s].outbox.is_empty()
+        if want == e.peers[s].want_write { continue }
+        e.peers[s].want_write = want
+        set_interest(mut poll, e.peers[s].fd, e.peers[s].token(s), want)
+    }
+    for c in 0u64..e.conns.len() {
+        if !e.conns[c].alive { continue }
+        let want = !e.conns[c].outbox.is_empty()
+        if want == e.conns[c].want_write { continue }
+        e.conns[c].want_write = want
+        set_interest(mut poll, e.conns[c].fd, e.conns[c].token(c), want)
+    }
+}
+
+priv fn set_interest(mut poll: std.sys.Poller, fd: i32, token: u64, write: bool) needs { std.sys.Poll } {
+    let i = std.sys.Interest.of(.Readable)
+    std.sys.Poll.modify(mut poll, fd, std.sys.Token { raw: token }, if write { i.with(.Writable) } else { i }) ?? ()
+}
+
+/// Runs until a `Quit` command, then saves everything.
+pub fn Engine.serve(
+    mut e: Engine,
+    mut poll: std.sys.Poller,
+    cmds: std.sync.Receiver<Cmd>,
+    jobs: std.sync.Sink<ht.storage.Job>,
+    done: std.sync.Receiver<ht.storage.Done>,
+    board: std.sync.Shared<std.sync.Mutex<View>>,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    poll_add(mut poll, e.listen4, LISTEN4)
+    poll_add(mut poll, e.listen6, LISTEN6)
+    poll_add(mut poll, e.api, API)
+    poll_add(mut poll, e.dht.sock, UDP_DHT)
+    poll_add(mut poll, e.trackers.sock4, UDP_TRACKER4)
+    poll_add(mut poll, e.trackers.sock6, UDP_TRACKER6)
+    poll_add(mut poll, e.lsd4, UDP_LSD4)
+    poll_add(mut poll, e.lsd6, UDP_LSD6)
+    if e.online { poll_add(mut poll, e.ports.sock, UDP_SSDP) }
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let datagram = std.bytes.Bytes.with_capacity(65536u64)
+    let stopping = 0u64
+    let published = 0u64
+    loop {
+        let now = mono_ms()
+        e.collect(done, now)
+        loop {
+            match cmds.try_recv() {
+                .Ok(c) => e.run(c, now)
+                .Err(_) => break
+            }
+        }
+        if e.quit {
+            if stopping == 0u64 {
+                // Say goodbye to the trackers, but never keep the user waiting long.
+                stopping = now
+                for i in 0u64..e.torrents.len() { if e.torrents[i].running { e.goodbye(i, now) } }
+            }
+            let results: Vec<ht.trackers.Outcome> = []
+            e.trackers.tick(now, mut results)
+            let settled = e.writing == 0u64 && e.jobs.is_empty()
+            if (settled && (e.trackers.idle() || now > stopping + 1000u64)) || now > stopping + 10000u64 { break }
+        } else { e.turn(now) }
+        e.hand_out(jobs)
+        e.flush_all()
+        e.sync_poll(mut poll)
+        if e.changed || now >= published + 1000u64 {
+            e.publish(board, now, false)
+            e.changed = false
+            published = now
+        }
+        let wait = if e.quit { 20u64 } else { e.patience() }
+        let n = std.sys.Poll.wait(mut poll, mut events, .Some(wait * 1000000u64)) ?? 0u64
+        if e.quit { continue }
+        let at = mono_ms()
+        for k in 0u64..n {
+            let ev = events[k]
+            let token = ev.token.raw
+            if token >= PEERS && token < PEERS * 2u64 { e.peer_event(token, ev.readable || ev.hangup, ev.writable, ev.error, at) }
+            else if token >= CONNS && token < PEERS { e.conn_event(token, ev.readable || ev.hangup, ev.error, at) }
+            else if token == LISTEN4 || token == LISTEN6 { e.accept_peers(if token == LISTEN4 { e.listen4 } else { e.listen6 }, at) }
+            else if token == API { e.accept_conns(at) }
+            else if token >= UDP_DHT && token <= UDP_SSDP { e.datagrams(token, mut datagram, at) }
+        }
+    }
+    e.shut(mut poll)
+    e.publish(board, mono_ms(), true)
+}
+
+/// Tells the trackers a running torrent stops now; it stays "running" in the saved session.
+fn Engine.goodbye(mut e: Engine, i: u64, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let uid = e.torrents[i].uid
+    for s in 0u64..e.peers.len() { if e.peers[s].alive && e.peers[s].torrent == uid { e.close_peer(s) } }
+    for k in 0u64..e.torrents[i].started.len() {
+        let url = e.torrents[i].started[k].clone()
+        e.announce(i, 0u64, url, ht.trackers.STOPPED)
+    }
+    let _ = now
+}
+
+fn Engine.collect(mut e: Engine, done: std.sync.Receiver<ht.storage.Done>, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    loop {
+        match done.try_recv() {
+            .Ok(d) => e.job_done(move d, now)
+            .Err(_) => break
+        }
+    }
+}
+
+/// Gives waiting jobs to the workers. The channel has room for every job we allow ourselves.
+fn Engine.hand_out(mut e: Engine, jobs: std.sync.Sink<ht.storage.Job>) {
+    let ready = std.mem.replace(mut e.jobs, [])
+    while !ready.is_empty() {
+        let j = ready.remove(0u64) ?? break
+        let _ = jobs.send(move j)
+    }
+}
+
+fn Engine.flush_all(mut e: Engine) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    for s in 0u64..e.peers.len() {
+        if !e.peers[s].alive || e.peers[s].connecting || e.peers[s].outbox.is_empty() { continue }
+        let fd = e.peers[s].fd
+        if !ht.net.flush(fd, mut e.peers[s].outbox) { e.close_peer(s) }
+    }
+    for c in 0u64..e.conns.len() {
+        if !e.conns[c].alive { continue }
+        let fd = e.conns[c].fd
+        if !ht.net.flush(fd, mut e.conns[c].outbox) || (e.conns[c].closing && e.conns[c].outbox.is_empty()) { e.close_conn(c) }
+    }
+}
+
+fn Engine.shut(mut e: Engine, mut poll: std.sys.Poller) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    for s in 0u64..e.peers.len() { if e.peers[s].alive { e.close_peer(s) } }
+    for c in 0u64..e.conns.len() { if e.conns[c].alive { e.close_conn(c) } }
+    e.sync_poll(mut poll)
+    for k in 0u64..e.files.len() { close_file(e.files[k].fd) }
+    let now = mono_ms()
+    for i in 0u64..e.torrents.len() { e.torrents[i].seeded_before = e.torrents[i].seeded_ms(now); e.torrents[i].seeding_since = 0u64 }
+    e.save(now)
+    if e.online { e.dht.save() }
+    let socks = [e.listen4, e.listen6, e.api, e.dht.sock, e.trackers.sock4, e.trackers.sock6, e.lsd4, e.lsd6, e.ports.sock]
+    for k in 0u64..socks.len() {
+        if socks[k] < 0i32 { continue }
+        std.sys.Poll.deregister(mut poll, socks[k]) ?? ()
+        ht.net.close(socks[k])
+    }
+}
+
+/// The way to a running engine: send a command, then wake it.
+pub linear struct Link {
+    cmds: std.sync.Sink<Cmd>
+    waker: std.sys.Waker
+    board: std.sync.Shared<std.sync.Mutex<View>>
+}
+
+pub fn Link.send(l: Link, move c: Cmd) {
+    let _ = l.cmds.send(move c)
+    l.waker.wake()
+}
+
+pub fn Link.share(l: Link) -> Link { Link { cmds: l.cmds.share(), waker: l.waker.share(), board: l.board.share() } }
+
+/// A link from its parts: a background task can take those, but not a whole `Link`.
+pub fn Link.join(cmds: std.sync.Sink<Cmd>, waker: std.sys.Waker, board: std.sync.Shared<std.sync.Mutex<View>>) -> Link {
+    Link { cmds: cmds.share(), waker: waker.share(), board: board.share() }
+}
+
+pub fn Link.release(move l: Link) {
+    let Link { cmds, waker, board } = move l
+    std.sync.Sink.release(move cmds)
+    std.sys.Waker.release(move waker)
+    std.sync.Shared.release_mutex(move board)
+}
+
+/// What the engine published last, and the errors since the last call.
+pub fn Link.view(l: Link) -> View {
+    std.sync.Shared.with_mutex(l.board, { mut b =>
+        let v = b.clone()
+        b.errors = []
+        v
+    })
+}
+
+/// Runs the engine in the background while `body` runs, then saves and stops it.
+@inline
+pub fn with_engine(s: Setup, body: |Link| -> ()) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win, std.tasks.Tasks } {
+    let cmd_ch = std.sync.Channel.unbounded<Cmd>()
+    defer std.sync.Channel.release(move cmd_ch)
+    let waker_ch = std.sync.Channel.new<std.sys.Waker>(1u64)
+    defer std.sync.Channel.close_drain(move waker_ch, { move w => std.sys.Waker.release(move w) })
+    let waker_tx = waker_ch.sink()
+    defer std.sync.Sink.release(move waker_tx)
+    let board = std.sync.Shared.new_mutex(View {})
+    defer std.sync.Shared.release_mutex(move board)
+    cmd_ch.with_receiver { cmd_rx =>
+        waker_ch.with_receiver { waker_rx =>
+            scope {
+                let main = fork { run(s, cmd_rx, board, waker_tx) ?? waker_tx.close() }
+                try {
+                    let waker = waker_rx.recv()?
+                    let link = Link { cmds: cmd_ch.sink(), waker: move waker, board: board.share() }
+                    body(link)
+                    link.send(.Quit)
+                    Link.release(move link)
+                } catch { _ => () }
+                std.tasks.Task.join_ok(move main)
+            }
+        }
+    }
+}
+
+priv fn run(s: Setup, cmds: std.sync.Receiver<Cmd>, board: std.sync.Shared<std.sync.Mutex<View>>, hello: std.sync.Sink<std.sys.Waker>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win, std.tasks.Tasks } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    let waker = std.sys.Poller.waker(mut poll, std.sys.Token { raw: 1u64 })?
+    defer std.sys.Waker.release(move waker)
+    match hello.send(waker.share()) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => std.sys.Waker.release(move item)
+        .Err(.Closed { item }) => std.sys.Waker.release(move item)
+    }
+    let job_ch = std.sync.Channel.unbounded<ht.storage.Job>()
+    defer std.sync.Channel.release(move job_ch)
+    let jobs = job_ch.sink()
+    defer std.sync.Sink.release(move jobs)
+    let done_ch = std.sync.Channel.unbounded<ht.storage.Done>()
+    defer std.sync.Channel.release(move done_ch)
+    let done = done_ch.sink()
+    defer std.sync.Sink.release(move done)
+    let e = Engine.open(s)
+    job_ch.with_receiver { job_rx =>
+        done_ch.with_receiver { done_rx =>
+            scope {
+                let a = fork { worker(job_rx, done, waker) }
+                let b = fork { worker(job_rx, done, waker) }
+                let c = fork { worker(job_rx, done, waker) }
+                e.serve(mut poll, cmds, jobs, done_rx, board)
+                jobs.close()
+                std.tasks.Task.join_ok(move a)
+                std.tasks.Task.join_ok(move b)
+                std.tasks.Task.join_ok(move c)
+            }
+        }
+    }
+}
+
+priv fn worker(rx: std.sync.Receiver<ht.storage.Job>, tx: std.sync.Sink<ht.storage.Done>, waker: std.sys.Waker) needs { std.sys.Fs, std.os.Libc } {
+    let r = rx.share()
+    let t = tx.share()
+    let w = waker.share()
+    defer std.sync.Receiver.release(move r)
+    defer std.sync.Sink.release(move t)
+    defer std.sys.Waker.release(move w)
+    ht.storage.run_worker(r, t, w)
+}

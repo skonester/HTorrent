@@ -1,0 +1,139 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0.
+/// The program: a browser's message to HTorrent, a second launch, or the app with its windows.
+namespace ht
+
+struct Asked {
+    h: u64
+    ask: ht.gui.Ask
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks, ht.os.Win, ui.WindowHost, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc } {
+        let args: Vec<str> = []
+        for i in 0u64..64u64 { args.push(std.sys.Env.arg(i) ?? break) }
+        let exe = std.sys.Process.self_path() ?? ""
+        if !args.is_empty() && ht.native.is_browser_launch(args[0]) { return ht.native.serve(args[0], exe) }
+        // Tests point HTORRENT_HOME at a folder of their own, and HTORRENT_OFFLINE keeps them off the network; the browsers then keep pointing at the installed HTorrent.
+        let trial = std.sys.Env.var("HTORRENT_HOME") ?? ""
+        let home = if trial.is_empty() { std.sys.Env.var("USERPROFILE") ?? "" } else { trial.clone() }
+        if home.is_empty() {
+            ht.os.Win.message("Windows did not say where your user folder is.")
+            return 1u8
+        }
+        let dir = "$home\\.htorrent"
+        match ht.bridge.claim(dir) {
+            .Ours => {}
+            .Taken => {
+                ht.os.Win.allow_foreground()
+                if ht.bridge.forward(dir, args) { return 0u8 }
+                ht.os.Win.message("The running HTorrent instance did not accept the request")
+                return 1u8
+            }
+            .Failed => {
+                ht.os.Win.message("Could not use the folder $dir")
+                return 1u8
+            }
+        }
+        std.sys.Fs.make_dir_all("$dir\\logs") ?? ()
+        ht.os.Win.errors_to("$dir\\logs\\htorrent-errors.log")
+        if trial.is_empty() { ht.native.register(exe, "${std.sys.Env.var("LOCALAPPDATA") ?? home}\\HTorrent") }
+        ht.app.with_app(ht.app.Start { home, exe, args, online: std.sys.Env.var("HTORRENT_OFFLINE") is .None }, { app => windows(app) })
+        0u8
+    }
+}
+
+const TITLE: str = "HTorrent v2.0.0"
+
+fn spec(w: f32, h: f32, min_w: f32, min_h: f32) -> ui.app.WindowSpec {
+    ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size { w, h }, min: .Some(ui.Size { w: min_w, h: min_h }) }, theme: .Light }
+}
+
+/// Which windows are open.
+fn shell(g: ht.gui.Gui, mut sh: ui.app.Shell<ht.gui.Win, ht.gui.Msg>) {
+    sh.window_with(.Main, TITLE, spec(1164.0, 661.0, 640.0, 420.0))
+    sh.on_close(.Quit)
+    if g.search_open {
+        sh.window_with(.Search, "HTorrent - Search", spec(900.0, 600.0, 520.0, 300.0))
+        sh.on_close(.Cancel(.Search))
+        sh.on_change({ i => if i.focused { .Focused(.Search) } else { .Nothing } })
+    }
+    if g.settings_open {
+        sh.window_with(.Settings, "HTorrent Settings", spec(470.0, 620.0, 470.0, 620.0))
+        sh.on_close(.Cancel(.Settings))
+    }
+    if g.indexers_open {
+        sh.window_with(.Indexers, "Torznab Indexers", spec(540.0, 370.0, 540.0, 370.0))
+        sh.on_close(.Cancel(.Indexers))
+    }
+    if g.new_open {
+        sh.window_with(.AddIndexer, "Add Torznab Indexer", spec(460.0, 270.0, 460.0, 270.0))
+        sh.on_close(.Cancel(.AddIndexer))
+        sh.on_change({ i => if i.focused { .Focused(.AddIndexer) } else { .Nothing } })
+    }
+    if g.magnet_open {
+        sh.window_with(.Magnet, "Add Magnet", spec(480.0, 140.0, 480.0, 140.0))
+        sh.on_close(.Cancel(.Magnet))
+        sh.on_change({ i => if i.focused { .Focused(.Magnet) } else { .Nothing } })
+    }
+    if !g.trackers_for.is_empty() {
+        sh.window_with(.Trackers, "Add Trackers", spec(480.0, 140.0, 480.0, 140.0))
+        sh.on_close(.Cancel(.Trackers))
+        sh.on_change({ i => if i.focused { .Focused(.Trackers) } else { .Nothing } })
+    }
+    sh.every("tick", std.time.millis(500i64), .Tick)
+}
+
+fn windows(app: ht.app.Handle) needs { ui.WindowHost, ht.os.Win, std.sys.Clock } {
+    let r = ui.app.Runner.open<ht.gui.Win, ht.gui.Msg>()
+    defer r.close()
+    let fonts = ui.app.FontSet.new()
+    fonts.add(ui.FACE_REGULAR, "Segoe UI")
+    fonts.add(ui.FACE_MEDIUM, "Segoe UI Semibold")
+    fonts.add(ui.FACE_SEMIBOLD, "Segoe UI Semibold")
+    r.set_fonts(move fonts)
+    let g = ht.gui.Gui {}
+    g.refresh(app.engine.view(), app.read(~0u64))
+    let asked: Vec<Asked> = []
+    let raised = g.board.raise
+    while r.next(mut g, { g, mut sh => shell(g, mut sh) }, { win, g, mut v => ht.gui.draw(win, g, mut v) }, { mut g, move msg, mut cmds => ht.gui.on(mut g, move msg, mut cmds) }) {
+        if g.icons.is_empty() && r.is_open(.Main) {
+            let icons: Vec<ui.ImageId> = []
+            let _ = r.with_window(.Main, { mut w =>
+                for i in 0i32..10i32 {
+                    let rgba = Vec.filled<u8>(1936u64, 0u8)
+                    let _ = ht.os.Win.toolbar_icon(i, mut rgba.slice_mut(0u64, 1936u64))
+                    icons.push(w.upload_image(rgba, 22u64, 22u64))
+                }
+            })
+            g.icons = icons
+            r.invalidate(.Main)
+        }
+        let out = std.mem.replace(mut g.out, [])
+        for o in out {
+            match o {
+                .Engine(c) => app.engine.send(c.clone())
+                .App(d) => app.send(d.clone())
+                .Dialog { kind, title, text, ask } => asked.push(Asked { h: ht.os.dialog(kind, title, text), ask: ask.clone() })
+            }
+        }
+        if !g.stale { continue }
+        g.stale = false
+        let i = 0u64
+        while i < asked.len() {
+            if ht.os.dialog_poll(asked[i].h) is .Some(got) {
+                let ask = asked[i].ask.clone()
+                ht.util.drop_at(mut asked, i)
+                g.answered(ask, got)
+                r.wake_now()
+            } else { i += 1u64 }
+        }
+        g.refresh(app.engine.view(), app.read(g.board.hits_rev))
+        for e in g.view.errors { asked.push(Asked { h: ht.os.dialog(.Error, "HTorrent", "Error: $e"), ask: .Plain }) }
+        for e in g.board.errors { asked.push(Asked { h: ht.os.dialog(.Error, "HTorrent", "Error: $e"), ask: .Plain }) }
+        if g.board.raise != raised {
+            raised = g.board.raise
+            ht.os.Win.raise_window(TITLE)
+        }
+        r.invalidate_all()
+    }
+}

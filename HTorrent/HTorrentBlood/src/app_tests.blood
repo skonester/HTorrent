@@ -1,0 +1,396 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0. The search samples come from HTorrent's Kotlin SearchTest.
+namespace ht.app_tests
+
+fn bytes_of(text: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn text_of(data: Vec<u8>) -> str { std.text.from_utf8_lossy(data) }
+
+fn source(kind: ht.search.Kind) -> ht.search.Source {
+    let all = ht.search.sources([])
+    for s in all { if s.kind == kind { return s.clone() } }
+    all[0].clone()
+}
+
+test "Java properties are read and written the way Java does" {
+    // Written by Java 21.
+    let java = "#c\r\n#Mon Dec 28 10:00:00 CET 2026\r\na\\ b=\\ x\\=y\\:z\\#\\!\\t\r\ndownloadPath=C\\:\\\\Users\\\\J\\u00F6rg\\\\T \\u65E5\\u672C \\uD83D\\uDE00\r\n"
+    let p = ht.settings.Props.parse(bytes_of(java))
+    assert (p.get("downloadPath") ?? "") == "C:\\Users\\Jörg\\T 日本 😀"
+    assert (p.get("a b") ?? "") == " x=y:z#!\t"
+    let out = text_of(p.store("c"))
+    assert out == "#c\r\na\\ b=\\ x\\=y\\:z\\#\\!\\t\r\ndownloadPath=C\\:\\\\Users\\\\J\\u00F6rg\\\\T \\u65E5\\u672C \\uD83D\\uDE00\r\n"
+    let odd = ht.settings.Props.parse(bytes_of("! note\n  key : va\\\n   lue\nempty\nx=1\n"))
+    assert (odd.get("key") ?? "") == "value"
+    assert (odd.get("empty") ?? "?") == ""
+    assert (odd.get("x") ?? "") == "1"
+    assert ht.settings.java_double(0.0) == "0.0"
+    assert ht.settings.java_double(1.5) == "1.5"
+    assert ht.settings.java_double(2.0) == "2.0"
+}
+
+test "settings survive a save, and bad values fall back" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = "${std.sys.Env.var("TEMP") ?? "."}\\htorrent-blood-tests\\settings"
+        std.sys.Fs.make_dir_all(dir) ?? ()
+        let s = ht.settings.Settings {
+            folder: "D:\\Größe", down_kib: 5u64, start_new: false, port: 6881u64, ratio: 1.25, minutes: 90u64, tracker_list: "https://x.example/a?b=c", watch: "C:\\in",
+        }
+        assert ht.settings.save("$dir\\a.properties", s)
+        assert ht.settings.load("$dir\\a.properties", "C:\\d", 0u64) == s
+        std.sys.Fs.write("$dir\\b.properties", bytes_of("downloadPath=\nlistenPort=80\nseedRatio=-1\nuploadLimitKiB=x\nresumeOnLaunch=maybe\ntrackerListUrl=ftp://x\n")) ?? ()
+        let b = ht.settings.load("$dir\\b.properties", "C:\\d", 40007u64)
+        assert b.folder == "C:\\d"
+        assert b.port == 20007u64
+        assert b.ratio == 0.0
+        assert b.up_kib == 0u64
+        assert b.resume
+        assert b.tracker_list == ""
+        let list: Vec<ht.settings.Indexer> = [ht.settings.Indexer { id: "1", name: "My = one", url: "http://127.0.0.1:9117/torznab/", key: "k#1" }]
+        assert ht.settings.save_indexers("$dir\\t.properties", list)
+        assert ht.settings.load_indexers("$dir\\t.properties") == list
+        assert ht.settings.uuid().len() == 36u64
+    }
+}
+
+test "the settings form explains what is wrong" {
+    let good = ht.settings.Form.of(ht.settings.Settings { folder: "C:\\x", ratio: 1.5 })
+    assert good.ratio == "1.5"
+    let (s, why) = good.check()
+    assert why == ""
+    assert s.folder == "C:\\x"
+    let bad = good.clone()
+    bad.port = "80"
+    let (_, port) = bad.check()
+    assert port == "Enter a port from 1024 to 65535, or 0."
+    bad = good.clone()
+    bad.down = "-1"
+    let (_, limit) = bad.check()
+    assert limit == "Enter a download folder and nonnegative whole-number limits."
+    bad = good.clone()
+    bad.ratio = "abc"
+    let (_, ratio) = bad.check()
+    assert ratio == "Enter a seeding ratio such as 1.5, or 0."
+    bad = good.clone()
+    bad.ip_filter = "x.example"
+    let (_, list) = bad.check()
+    assert list == "The blocklist address must start with https:// or http://."
+    bad = good.clone()
+    bad.watch = "in|out"
+    let (_, watch) = bad.check()
+    assert watch == "Enter a valid watch folder."
+    assert (ht.settings.clean_folder("c:/a/./b/../c\\") ?? "") == "c:\\a\\c"
+    assert ht.settings.clean_folder("folder").is_none()
+    assert ht.settings.clean_folder("C:\\a?b").is_none()
+}
+
+test "piratebay parses string numbers and skips the empty result marker" {
+    let bay = source(.PirateBay)
+    let (hits, _) = bay.read("[{\"id\":\"59191690\",\"name\":\"Ubuntu 22.04 LTS\",\"info_hash\":\"2C6B6858D61DA9543D4231A71DB4B1C9264B0685\",\"leechers\":\"1\",\"seeders\":\"31\",\"size\":\"3654957056\",\"imdb\":\"\"}]")
+    assert hits.len() == 1u64
+    assert hits[0].title == "Ubuntu 22.04 LTS"
+    assert hits[0].size == 3654957056i64
+    assert hits[0].seeds == 31i64
+    assert hits[0].info == "https://thepiratebay.org/description.php?id=59191690"
+    let link = try { ht.metainfo.parse_magnet(hits[0].magnet)?.name } catch { _ => .None }
+    assert (link ?? "") == "Ubuntu 22.04 LTS"
+    let (none, _) = bay.read("[{\"id\":\"0\",\"name\":\"No results returned\",\"info_hash\":\"0000000000000000000000000000000000000000\",\"leechers\":\"0\",\"seeders\":\"0\",\"size\":\"0\"}]")
+    assert none.is_empty()
+}
+
+test "yts expands movies, eztv keeps its magnets" {
+    let (a, _) = source(.Yts).read("{\"status\":\"ok\",\"data\":{\"movie_count\":8,\"movies\":[{\"id\":59406,\"url\":\"https://yts.gg/movies/x\",\"imdb_code\":\"tt30849138\",\"title_long\":\"Matrix: Generation (2024)\",\"torrents\":[{\"url\":\"https://yts.gg/torrent/download/A\",\"hash\":\"ABCDEF0123456789ABCDEF0123456789ABCDEF01\",\"quality\":\"1080p\",\"type\":\"web\",\"seeds\":12,\"peers\":3,\"size_bytes\":1234}]}]}}")
+    assert a.len() == 1u64
+    assert a[0].title == "Matrix: Generation (2024) 1080p web"
+    assert a[0].info == "https://yts.gg/movies/x"
+    assert a[0].size == 1234i64
+    let (b, _) = source(.Eztv).read("{\"torrents\":[{\"id\":1469305,\"hash\":\"a017\",\"magnet_url\":\"magnet:?xt=urn:btih:a017ac9bf02de9e36f1f9177bdb60612186b0b0d&dn=GoT\",\"title\":\"Game of Thrones S01E10 EZTV\",\"seeds\":5,\"peers\":1,\"size_bytes\":\"999\",\"imdb_id\":\"0944947\"}]}")
+    assert b.len() == 1u64
+    assert b[0].hash == "A017AC9BF02DE9E36F1F9177BDB60612186B0B0D"
+    assert b[0].size == 999i64
+    assert b[0].info == "https://eztvx.to/ep/1469305/game-of-thrones-s01e10/"
+}
+
+test "nyaa and 1337x pages are read" {
+    let (n, _) = source(.Nyaa).read("<html><table class=\"x\"><tbody><tr><td>no</td></tr></tbody></table><table class=\"table torrent-list\"><tbody><tr class=\"default\"><td><a href=\"/?c=6_1\" title=\"Software - Applications\"><img src=\"x.png\"></a></td><td colspan=\"2\"><a href=\"/view/96659#comments\" class=\"comments\">3</a><a href=\"/view/96659\" title=\"Koha Live CD\">Koha Live CD</a></td><td class=\"text-center\"><a href=\"/download/96659.torrent\"></a><a href=\"magnet:?xt=urn:btih:45008e48c8800b7d7643337b2e70a634e4c69f6a&amp;dn=Koha\"></a></td><td class=\"text-center\">624.0 MiB</td><td class=\"text-center\">2009-11-03 07:03</td><td class=\"text-center\">7</td><td class=\"text-center\">2</td><td class=\"text-center\">0</td></tr></tbody></table>")
+    assert n.len() == 1u64
+    assert n[0].title == "Koha Live CD"
+    assert n[0].magnet == "magnet:?xt=urn:btih:45008e48c8800b7d7643337b2e70a634e4c69f6a&dn=Koha"
+    assert n[0].size == 654311424i64
+    assert n[0].seeds == 7i64
+    assert n[0].peers == 2i64
+    assert n[0].info == "https://nyaa.si/view/96659"
+    let (x, _) = source(.X1337).read("<table class=\"table-list\"><tbody><tr><td class=\"coll-1 name\"><a href=\"/sub/1/0/\" class=\"icon\"></a><a href=\"/torrent/123/Some-Movie/\">Some Movie</a></td><td class=\"coll-2 seeds\">40</td><td class=\"coll-3 leeches\">4</td><td class=\"coll-date\">Jan. 1st</td><td class=\"coll-4 size mob-uploader\">1.5 GB<span class=\"seeds\">40</span></td></tr></tbody></table>")
+    assert x.len() == 1u64
+    assert x[0].title == "Some Movie"
+    assert x[0].link() == ""
+    assert x[0].size == 1610612736i64
+    assert x[0].seeds == 40i64
+    assert x[0].info == "https://1337x.to/torrent/123/Some-Movie/"
+    assert ht.search.page_magnet("<p><a href='/x'>x</a><a class=b href=\"magnet:?xt=urn:btih:1&amp;dn=a\">M</a>") == "magnet:?xt=urn:btih:1&dn=a"
+}
+
+test "torznab addresses and answers" {
+    let list: Vec<ht.settings.Indexer> = [ht.settings.Indexer { id: "1", name: "Mine", url: "http://127.0.0.1:9117/api/v2.0/indexers/x/results/torznab/", key: "KEY" }]
+    let all = ht.search.sources(list)
+    let s = all[all.len() - 1u64].clone()
+    let u = s.urls(ht.search.Query { text: "big buck", category: .Movies })
+    assert u.len() == 1u64
+    assert u[0] == "http://127.0.0.1:9117/api/v2.0/indexers/x/results/torznab/api?t=search&q=big+buck&cat=2000&apikey=KEY"
+    let m = s.urls(ht.search.Query { text: "", imdb: "tt0133093" })
+    assert m[0].contains("t=movie&imdbid=0133093")
+    let (hits, why) = s.read("<?xml version=\"1.0\"?><rss xmlns:torznab=\"x\"><channel><link>http://a/</link><item><title><![CDATA[A & B]]></title><guid>http://a/1</guid><link>http://a/dl?x=1&amp;y=2</link><size>1000</size><enclosure url=\"http://a/dl?x=1&amp;y=2\" length=\"1\" type=\"application/x-bittorrent\"/><torznab:attr name=\"seeders\" value=\"9\"/><torznab:attr name=\"peers\" value=\"11\"/></item><item><title>M &quot;x&quot;</title><torznab:attr name=\"magneturl\" value=\"magnet:?xt=urn:btih:a017ac9bf02de9e36f1f9177bdb60612186b0b0d\"/></item></channel></rss>")
+    assert why == ""
+    assert hits.len() == 2u64
+    assert hits[0].title == "A & B"
+    assert hits[0].link() == "http://a/dl?x=1&y=2"
+    assert hits[0].seeds == 9i64
+    assert hits[0].info == "http://a/1"
+    assert hits[1].title == "M \"x\""
+    assert hits[1].hash == "A017AC9BF02DE9E36F1F9177BDB60612186B0B0D"
+    let (_, wrong) = s.read("<?xml version=\"1.0\"?><error code=\"100\" description=\"Invalid API Key\"/>")
+    assert wrong == "Invalid API Key"
+}
+
+test "the archive is read, and copies from several sources are merged" {
+    let (a, _) = source(.Archive).read("{\"response\":{\"docs\":[{\"identifier\":\"nosferatu\",\"title\":[\"Nosferatu\"],\"item_size\":5},{\"identifier\":\"b\"}]}}")
+    assert a.len() == 2u64
+    assert a[0].title == "Nosferatu"
+    assert a[0].link() == "https://archive.org/download/nosferatu/nosferatu_archive.torrent"
+    assert a[1].title == "b"
+    let hash = "A017AC9BF02DE9E36F1F9177BDB60612186B0B0D"
+    let hits: Vec<ht.search.Hit> = [
+        ht.search.Hit { source: "One", title: "a", hash: hash.clone(), seeds: 3i64 },
+        ht.search.Hit { source: "Two", title: "b", hash: ht.util.ascii_lower(hash), seeds: 8i64 },
+        ht.search.Hit { source: "One", title: "c", info: "x", seeds: 5i64 },
+    ]
+    let m = ht.search.merge(hits)
+    assert m.len() == 2u64
+    assert m[0].title == "b"
+    assert m[0].source == "One, Two"
+    ht.search.sort(mut m, .Seeds, false)
+    assert m[0].title == "c"
+}
+
+fn names(text: str, imdb: str, category: ht.search.Category) -> str {
+    let out = ""
+    for s in ht.search.sources([]) { if s.supports(ht.search.Query { text: text.clone(), imdb: imdb.clone(), category }) { out = "$out${s.name} " } }
+    out
+}
+
+test "sources are chosen by category and kind of query" {
+    assert names("ubuntu", "", .All) == "PirateBay YTS Nyaa 1337x Internet Archive "
+    assert names("", "tt0944947", .All) == "YTS EZTV "
+    assert names("", "tt0944947", .Tv) == "EZTV "
+    assert names("x", "", .Anime) == "Nyaa "
+    assert !source(.PirateBay).supports(ht.search.Query { text: "!!!" })
+    assert ht.search.imdb_id(" TT0133093 ") == "tt0133093"
+    assert ht.search.imdb_id("tt12") == ""
+    assert ht.search.file_size("1 KiB") == 1024i64
+    assert ht.search.file_size("1.5 MB") == 1572864i64
+    assert ht.search.file_size("big") == -1i64
+}
+
+test "a second launch hands its arguments to the first" {
+    let notes = std.sync.Shared.new_mutex("")
+    defer std.sync.Shared.release_mutex(move notes)
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Random.Live, ht.os.Win, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let dir = "${std.sys.Env.var("TEMP") ?? "."}\\htorrent-blood-tests\\bridge"
+        std.sys.Fs.remove_tree(dir) ?? ()
+        let ours = ht.bridge.claim(dir) is .Ours
+        let taken = ht.bridge.claim(dir) is .Taken
+        let b = ht.bridge.Bridge.open(dir)
+        scope {
+            let other = fork { ht.bridge.forward(dir, ["magnet:?xt=urn:btih:1", "C:\\ä.torrent"]) }
+            for _ in 0u64..200u64 {
+                let got = b.poll(ht.engine.mono_ms())
+                for args in got { std.sync.Shared.with_mutex(notes, { mut n => n.push("${args.len()} ${args[0]} ${args[1]}") }) }
+                if !got.is_empty() { break }
+                std.tasks.sleep(std.time.millis(20i64)) ?? ()
+            }
+            let ok = std.tasks.Task.join_ok(move other)
+            std.sync.Shared.with_mutex(notes, { mut n => n.push(" $ours $taken $ok") })
+        }
+        b.close()
+        let left = std.sys.Fs.exists("$dir\\instance.info") ?? true
+        std.sync.Shared.with_mutex(notes, { mut n => n.push(" $left") })
+    }
+    assert std.sync.Shared.with_mutex(notes, { mut n => n.clone() }) == "2 magnet:?xt=urn:btih:1 C:\\ä.torrent true true true false"
+}
+
+/// A message without its length.
+fn tail(b: std.bytes.Bytes) -> str {
+    let raw: [u8] = b
+    std.text.from_utf8_lossy(raw[4u64..raw.len()])
+}
+
+fn ask(json: str) -> str needs { ht.os.Win } {
+    match ht.native.read_ask(bytes_of(json)) {
+        .Nothing => "nothing"
+        .Open(arg) => "open $arg"
+        .Refuse(why) => why
+    }
+}
+
+test "the browser extension's messages" {
+    provide { ht.os.Win } {
+        assert ask("{\"type\":\"ping\"}") == "nothing"
+        assert ask("{\"type\":\"open\"}") == "open "
+        assert ask("{\"type\":\"add-magnet\",\"url\":\"magnet:?xt=urn:btih:abc&dn=x\"}") == "open magnet:?xt=urn:btih:abc&dn=x"
+        assert ask("{\"type\":\"add-magnet\",\"url\":\"magnet:?xt=urn:btih:abc \\\"x\"}") == "That is not a magnet link"
+        assert ask("{\"type\":\"add-file\",\"path\":\"C:\\\\Windows\\\\notepad.exe\"}") == "That is not a .torrent file"
+        assert ask("{\"type\":\"format\"}") == "Unknown request"
+        assert ask("[1") == "The message is not valid JSON"
+    }
+    let a = ht.native.answer("")
+    assert a.byte(0u64).to_u64() + 4u64 == a.len()
+    assert tail(a) == "{\"ok\":true,\"version\":\"2.0.0\"}"
+    assert tail(ht.native.answer("no")) == "{\"ok\":false,\"error\":\"no\",\"version\":\"2.0.0\"}"
+    assert ht.native.manifest("C:\\a\\HTorrent.exe").contains("\"path\": \"C:\\\\a\\\\HTorrent.exe\"")
+}
+
+test "blocklists in every format" {
+    let b = ht.blocklist.parse("# note\nBad:1.2.3.0-1.2.3.255\n5.0.0.0 - 5.0.0.9 , 000 , x\n6.0.0.0 - 6.0.0.9 , 200 , allowed\n10.0.0.0/8\n1.2.4.0-1.2.4.5\n")
+    assert b.len() == 3u64
+    assert b.blocks(ht.util.Addr.v4(0x01020304u32, 1u16))
+    assert b.blocks(ht.util.Addr.v4(0x01020405u32, 1u16))
+    assert !b.blocks(ht.util.Addr.v4(0x01020406u32, 1u16))
+    assert !b.blocks(ht.util.Addr.v4(0x06000001u32, 1u16))
+    assert b.blocks(ht.util.Addr.v4(0x0affffffu32, 1u16))
+    assert ht.blocklist.parse(b.text()).len() == 3u64
+}
+
+test "tracker lists and local discovery messages" {
+    let t = ht.trackers.parse_list("# c\nudp://a.example:1/announce\n\nftp://b\nhttps://c.example/announce\nudp://a.example:1/announce\n")
+    assert t.len() == 2u64
+    assert t[1] == "https://c.example/announce"
+}
+
+struct Stop { over: bool }
+
+/// A tiny web server for the tests: answers each path with one fixed reply until `stop`.
+fn serve(listener: i32, pages: Vec<(str, str)>, file: Vec<u8>, stop: std.sync.Shared<std.sync.Mutex<Stop>>) needs { std.sys.Net, std.tasks.Tasks, std.sys.Clock } {
+    let conns: Vec<(i32, std.bytes.Bytes)> = []
+    while !std.sync.Shared.with_mutex(stop, { mut s => s.over }) {
+        loop {
+            let fd = ht.net.accept(listener)
+            if fd < 0i32 { break }
+            conns.push((fd, std.bytes.Bytes.with_capacity(1024u64)))
+        }
+        let i = 0u64
+        while i < conns.len() {
+            let (fd, got) = conns[i].clone()
+            let alive = ht.net.fill(fd, mut got, 65536u64)
+            let text = std.text.from_utf8_lossy(got)
+            if ht.util.find(text, "\r\n\r\n") is .Some(_) {
+                let path = text.split(" ")[1].clone()
+                let out = std.bytes.Bytes.with_capacity(1024u64)
+                let reply = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                for p in pages {
+                    let (at, page) = p.clone()
+                    if path.starts_with(at) { reply = page }
+                }
+                if path.starts_with("/file") {
+                    reply = "HTTP/1.1 200 OK\r\nContent-Length: ${file.len()}\r\nConnection: close\r\n\r\n"
+                    out.push_str(reply)
+                    out.push_bytes(file)
+                } else { out.push_str(reply) }
+                let _ = ht.net.flush(fd, mut out)
+                alive = false
+            }
+            if !alive {
+                ht.net.close(fd)
+                ht.util.drop_at(mut conns, i)
+                continue
+            }
+            conns[i] = (fd, got)
+            i += 1u64
+        }
+        std.tasks.sleep(std.time.millis(5i64)) ?? ()
+    }
+}
+
+fn page(body: str) -> str { "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body" }
+
+fn moved(to: str) -> str { "HTTP/1.1 302 Found\r\nLocation: $to\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" }
+
+/// Waits until the board or the engine's view shows what `ready` looks for.
+fn wait_board(h: ht.app.Handle, ready: |ht.app.Board, ht.engine.View| -> bool) -> ht.app.Board needs { std.tasks.Tasks, std.sys.Clock } {
+    let errors: Vec<str> = []
+    for _ in 0u64..600u64 {
+        let b = h.read(0xffffffffffu64)
+        let v = h.engine.view()
+        for e in b.errors { errors.push(e.clone()) }
+        for e in v.errors { errors.push(e.clone()) }
+        b.errors = errors.clone()
+        if ready(b, v) { return b }
+        std.tasks.sleep(std.time.millis(20i64)) ?? ()
+    }
+    ht.app.Board { search_status: "timed out" }
+}
+
+test "links, lists, the watch folder and search work against a local web server" {
+    let notes = std.sync.Shared.new_mutex("")
+    defer std.sync.Shared.release_mutex(move notes)
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, ht.os.Win, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let home = "${std.sys.Env.var("TEMP") ?? "."}\\htorrent-blood-tests\\app"
+        std.sys.Fs.remove_tree(home) ?? ()
+        std.sys.Fs.make_dir_all("$home\\watch") ?? ()
+        let one = ht.engine.make_torrent([ht.engine.Item { path: "a.txt", data: bytes_of("hello") }], 16384u64, false)
+        let two = ht.engine.make_torrent([ht.engine.Item { path: "b.txt", data: bytes_of("world!") }], 16384u64, false)
+        std.sys.Fs.write("$home\\watch\\two.torrent", two) ?? ()
+        let (listener, port) = ht.net.listen(ht.util.Addr.v4(0x7f000001u32, 0u16), false)
+        let site = "http://127.0.0.1:$port"
+        let rss = "<rss><channel><item><title>Found it</title><enclosure url=\"$site/file\"/><size>12</size><torznab:attr name=\"seeders\" value=\"4\"/></item></channel></rss>"
+        let pages: Vec<(str, str)> = [
+            ("/go", moved("/again")), ("/again", moved("$site/file")), ("/loop", moved("/loop")), ("/html", page("<html>")),
+            ("/magnet", moved("magnet:?xt=urn:btih:a017ac9bf02de9e36f1f9177bdb60612186b0b0d&dn=Moved")),
+            ("/trackers", page("udp://t.example:1/announce\n# c\nhttp://u.example/announce")), ("/block", page("x:9.0.0.0-9.0.0.255\n8.8.8.0/24\n")),
+            ("/torznab/api", page(rss)),
+        ]
+        let stop = std.sync.Shared.new_mutex(Stop { over: false })
+        defer std.sync.Shared.release_mutex(move stop)
+        scope {
+            let web = fork { serve(listener, pages, one, stop) }
+            ht.app.with_app(ht.app.Start { home: home.clone(), exe: "C:\\none\\HTorrent.exe", args: ["$home\\nothing.torrent"], online: false }, { h =>
+                let _ = wait_board(h, { b, v => v.ready })
+                let s = wait_board(h, { b, v => v.ready }).settings.clone()
+                s.folder = "$home\\got"
+                s.start_new = false
+                s.tracker_list = "$site/trackers"
+                s.ip_filter = "$site/block"
+                s.watch = "$home\\watch"
+                h.send(.Save(s))
+                let lists = wait_board(h, { b, v => b.lists.contains("9 extra") && b.lists.contains("2 blocked") && v.ranges == 2u64 })
+                std.sync.Shared.with_mutex(notes, { mut n => n.push("${lists.lists}/") })
+                h.send(.AddLink(" $site/go "))
+                let _ = wait_board(h, { b, v => v.rows.len() == 1u64 })
+                h.send(.AddLink("$site/magnet"))
+                let _ = wait_board(h, { b, v => v.rows.len() == 2u64 })
+                h.send(.AddLink("$site/loop"))
+                h.send(.AddLink("$site/html"))
+                h.send(.AddLink("$site/missing"))
+                let e = wait_board(h, { b, v => b.errors.len() == 3u64 })
+                let sorted = e.errors.clone()
+                sorted.sort()
+                for x in sorted { std.sync.Shared.with_mutex(notes, { mut n => n.push("$x/") }) }
+                h.send(.Indexers([ht.settings.Indexer { id: "1", name: "Local", url: "$site/torznab", key: "" }]))
+                h.send(.Search { text: "it", category: .All, on: [false, false, false, false, false, false, true] })
+                let r = wait_board(h, { b, v => b.hits.len() == 1u64 && !b.searching })
+                std.sync.Shared.with_mutex(notes, { mut n => n.push("${r.search_status} ${r.hits[0].title} ${r.hits[0].seeds}/") })
+                // The watch folder is looked at after five seconds.
+                let _ = wait_board(h, { b, v => v.rows.len() == 3u64 })
+                std.sync.Shared.with_mutex(notes, { mut n => n.push("${h.engine.view().rows.len()}") })
+            })
+            std.sync.Shared.with_mutex(stop, { mut s => s.over = true })
+            std.tasks.Task.join_ok(move web)
+        }
+        ht.net.close(listener)
+        assert (std.sys.Fs.read_text("$home\\.htorrent\\watch-seen.txt") ?? "").contains("two.torrent|")
+        assert (std.sys.Fs.read_text("$home\\.htorrent\\tracker-list.txt") ?? "") == "udp://t.example:1/announce\nhttp://u.example/announce"
+    }
+    assert std.sync.Shared.with_mutex(notes, { mut n => n.clone() }) == "9 extra trackers for public torrents · 2 blocked address ranges/That link isn't a .torrent file/The torrent link answered HTTP 404/The torrent link redirected too many times/1 results Found it 4/3"
+}

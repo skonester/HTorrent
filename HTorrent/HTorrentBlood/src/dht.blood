@@ -1,0 +1,557 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0. Follows HTorrent's Kotlin Dht.kt, which adapted rqbit/crates/dht
+// (Copyright 2021 Igor Katson, Apache-2.0; see RQBIT-NOTICE.md).
+/// A DHT node (BEP 5, IPv4): it finds peers, announces us, and answers other nodes. The engine's loop owns it.
+namespace ht.dht
+
+pub const BOOTSTRAP: [(str, u16); 2] = [("dht.transmissionbt.com", 6881u16), ("dht.libtorrent.org", 25401u16)]
+const TIMEOUT_MS: u64 = 10000u64
+const NO_LOOKUP: u64 = 0u64
+
+@derive(Copy)
+struct Node {
+    id: [u8; 20]
+    addr: ht.util.Addr
+    seen: u64
+    failures: u8
+}
+
+@derive(Copy)
+struct Query {
+    addr: ht.util.Addr
+    lookup: u64
+    sent: u64
+}
+
+@derive(Copy)
+struct Candidate {
+    id: [u8; 20]
+    addr: ht.util.Addr
+    asked: bool
+}
+
+struct Token {
+    id: [u8; 20]
+    addr: ht.util.Addr
+    value: Vec<u8>
+}
+
+struct Lookup {
+    id: u64
+    target: [u8; 20]
+    /// The torrent that wants peers; 0 when the lookup only fills the node table.
+    torrent: u64
+    announce_port: u16
+    candidates: Vec<Candidate>
+    tokens: Vec<Token>
+    asked: u64
+    waiting: u64
+}
+
+@derive(Copy)
+struct Stored {
+    addr: ht.util.Addr
+    at: u64
+}
+
+@derive(Copy)
+pub struct Found {
+    pub torrent: u64
+    pub addr: ht.util.Addr
+}
+
+pub struct Dht {
+    pub id: [u8; 20]
+    pub sock: i32
+    pub port: u16
+    nodes: Vec<Node>
+    pending: Map<u32, Query>
+    lookups: Vec<Lookup>
+    store: Map<str, Vec<Stored>>
+    /// Nodes saved by the last run, asked first.
+    seeds: Vec<ht.util.Addr>
+    secret: Vec<u8>
+    old_secret: Vec<u8>
+    rotated: u64
+    serial: u32
+    next_lookup: u64
+    window: u64
+    window_sent: u64
+    maintained: u64
+    file: str
+    /// Set when the node knows nobody and wants the bootstrap names resolved.
+    pub want_bootstrap: bool
+}
+
+pub fn random(n: u64) -> Vec<u8> needs { std.sys.Random } {
+    try { std.sys.Random.bytes(n)? } catch { _ => Vec.filled<u8>(n, 7u8) }
+}
+
+pub fn Dht.open(file: str, now: u64) -> Dht needs { std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let id = ht.util.hash_at(random(20u64), 0u64)
+    let seeds: Vec<ht.util.Addr> = []
+    let raw = std.sys.Fs.read(file) ?? []
+    let saved: Option<ht.bencode.Node> = try { .Some(ht.bencode.parse(raw)?) } catch { _ => .None }
+    if saved is .Some(root) {
+        if root.dict_get("id") is .Some(n) {
+            if n.as_bytes() is .Some(b) { if b.len() == 20u64 { id = ht.util.hash_at(b, 0u64) } }
+        }
+        if root.dict_get("nodes") is .Some(list) {
+            if list.value is .List(rows) {
+                for i in 0u64..rows.len() {
+                    if seeds.len() >= 64u64 { break }
+                    let .Some(host) = rows[i].dict_get("host") else { continue }
+                    let .Some(p) = rows[i].dict_get("port") else { continue }
+                    let port = p.as_int() ?? 0i64
+                    if port < 1i64 || port > 65535i64 { continue }
+                    if ht.util.Addr.parse(host.as_str() ?? "", port.to_u16()) is .Some(a) { if !a.v6 { seeds.push(a) } }
+                }
+            }
+        }
+    }
+    let sock = ht.net.udp(false, 0u16)
+    Dht {
+        id, sock, port: ht.net.port_of(sock), nodes: [], pending: Map.new(), lookups: [], store: Map.new(), seeds: move seeds,
+        secret: random(20u64), old_secret: random(20u64), rotated: now, serial: 1u32, next_lookup: 1u64,
+        window: 0u64, window_sent: 0u64, maintained: now, file: file.clone(), want_bootstrap: true,
+    }
+}
+
+/// A node that does nothing, for tests and torrents without the network.
+pub fn Dht.off() -> Dht {
+    Dht {
+        id: [0u8; 20], sock: -1i32, port: 0u16, nodes: [], pending: Map.new(), lookups: [], store: Map.new(), seeds: [], secret: [],
+        old_secret: [], rotated: 0u64, serial: 1u32, next_lookup: 1u64, window: 0u64, window_sent: 0u64, maintained: 0u64, file: "",
+        want_bootstrap: false,
+    }
+}
+
+pub fn Dht.node_count(d: Dht) -> u64 { d.nodes.len() }
+
+/// How many leading bits two ids share: the bucket a node belongs in.
+priv fn shared_bits(a: [u8; 20], b: [u8; 20]) -> u64 {
+    for i in 0u64..20u64 {
+        let x = a[i] ^ b[i]
+        if x != 0u8 {
+            let n = i * 8u64
+            let mask = 128u8
+            while (x & mask) == 0u8 {
+                n += 1u64
+                mask = mask >> 1u8
+            }
+            return n
+        }
+    }
+    160u64
+}
+
+/// Is `a` closer to `target` than `b`?
+priv fn closer(target: [u8; 20], a: [u8; 20], b: [u8; 20]) -> bool {
+    for i in 0u64..20u64 {
+        let x = a[i] ^ target[i]
+        let y = b[i] ^ target[i]
+        if x != y { return x < y }
+    }
+    false
+}
+
+priv fn add_node(mut d: Dht, id: [u8; 20], addr: ht.util.Addr, now: u64) {
+    if id == d.id || !addr.usable() { return }
+    let bucket = shared_bits(d.id, id)
+    let same = 0u64
+    let dead: Option<u64> = .None
+    for i in 0u64..d.nodes.len() {
+        if d.nodes[i].id == id {
+            if d.nodes[i].addr == addr {
+                d.nodes[i].seen = now
+                d.nodes[i].failures = 0u8
+            }
+            return
+        }
+        if shared_bits(d.id, d.nodes[i].id) == bucket {
+            same += 1u64
+            if d.nodes[i].failures >= 2u8 { dead = .Some(i) }
+        }
+    }
+    let node = Node { id, addr, seen: now, failures: 0u8 }
+    if dead is .Some(i) { d.nodes[i] = node } else if same < 8u64 { d.nodes.push(node) }
+}
+
+priv fn closest(d: Dht, target: [u8; 20], count: u64) -> Vec<Node> {
+    let out: Vec<Node> = Vec.with_capacity(count + 1u64)
+    for i in 0u64..d.nodes.len() {
+        let n = d.nodes[i]
+        if n.failures >= 2u8 { continue }
+        let at = out.len()
+        while at > 0u64 && closer(target, n.id, out[at - 1u64].id) { at -= 1u64 }
+        if at < count {
+            out.push(n)
+            let k = out.len() - 1u64
+            while k > at {
+                out[k] = out[k - 1u64]
+                k -= 1u64
+            }
+            out[at] = n
+            if out.len() > count { out.truncate(count) }
+        }
+    }
+    out
+}
+
+priv fn send(mut d: Dht, to: ht.util.Addr, data: [u8], now: u64) -> bool needs { std.sys.Net } {
+    // At most 250 messages a second, like the Kotlin engine.
+    if d.window != now / 1000u64 {
+        d.window = now / 1000u64
+        d.window_sent = 0u64
+    }
+    if d.window_sent >= 250u64 { return false }
+    d.window_sent += 1u64
+    ht.net.send_to(d.sock, to, data)
+}
+
+/// Sends a query. `args` holds the bencoded arguments that sort after "id".
+priv fn query(mut d: Dht, to: ht.util.Addr, method: str, args: [u8], before_id: bool, lookup: u64, now: u64) -> bool needs { std.sys.Net } {
+    if d.pending.len() >= 1024u64 || !to.usable() || to.v6 { return false }
+    d.serial = if d.serial >= 0x7fffffffu32 { 1u32 } else { d.serial + 1u32 }
+    let m = std.bytes.Bytes.with_capacity(160u64)
+    m.push_str("d1:ad")
+    if before_id { m.push_bytes(args) }
+    m.push_str("2:id20:")
+    m.push_bytes(d.id)
+    if !before_id { m.push_bytes(args) }
+    m.push_str("e1:q")
+    ht.bencode.push_str(mut m, method)
+    m.push_str("1:t4:")
+    m.push_u32_be(d.serial)
+    m.push_str("1:v4:HT201:y1:qe")
+    let serial = d.serial
+    if !send(mut d, to, m, now) { return false }
+    d.pending.insert(serial, Query { addr: to, lookup, sent: now })
+    true
+}
+
+pub fn Dht.ping(mut d: Dht, to: ht.util.Addr, now: u64) needs { std.sys.Net } {
+    let _ = query(mut d, to, "ping", [], false, NO_LOOKUP, now)
+}
+
+/// Looks for a torrent's peers and announces us to the closest nodes. False when it can't yet; try again soon.
+pub fn Dht.find_peers(mut d: Dht, hash: [u8; 20], torrent: u64, port: u16, now: u64) -> bool needs { std.sys.Net } {
+    for i in 0u64..d.lookups.len() { if d.lookups[i].torrent == torrent { return true } }
+    let n = d.lookups.len()
+    begin(mut d, hash, torrent, port, now)
+    d.lookups.len() > n
+}
+
+/// Drops a torrent's lookup, so nothing is announced for it any more.
+pub fn Dht.forget(mut d: Dht, torrent: u64) { d.lookups.retain({ l => l.torrent != torrent }) }
+
+priv fn begin(mut d: Dht, target: [u8; 20], torrent: u64, port: u16, now: u64) needs { std.sys.Net } {
+    let start = closest(d, target, 32u64)
+    if start.is_empty() || d.lookups.len() >= 32u64 { return }
+    let candidates: Vec<Candidate> = []
+    for i in 0u64..start.len() { candidates.push(Candidate { id: start[i].id, addr: start[i].addr, asked: false }) }
+    d.lookups.push(Lookup {
+        id: d.next_lookup, target, torrent, announce_port: port, candidates: move candidates, tokens: [], asked: 0u64, waiting: 0u64,
+    })
+    d.next_lookup += 1u64
+    let at = d.lookups.len() - 1u64
+    advance(mut d, at, now)
+}
+
+/// Asks the closest nodes not asked yet, up to 8 at a time.
+priv fn advance(mut d: Dht, at: u64, now: u64) needs { std.sys.Net } {
+    while d.lookups[at].waiting < 8u64 && d.lookups[at].asked < 256u64 {
+        let best: Option<u64> = .None
+        let nearer_done = 0u64
+        for i in 0u64..d.lookups[at].candidates.len() {
+            if d.lookups[at].candidates[i].asked { continue }
+            let better = match best {
+                .Some(b) => closer(d.lookups[at].target, d.lookups[at].candidates[i].id, d.lookups[at].candidates[b].id)
+                .None => true
+            }
+            if better { best = .Some(i) }
+        }
+        let .Some(b) = best else { return }
+        // Enough closer nodes were asked: further ones won't know more.
+        for i in 0u64..d.lookups[at].candidates.len() {
+            if d.lookups[at].candidates[i].asked && closer(d.lookups[at].target, d.lookups[at].candidates[i].id, d.lookups[at].candidates[b].id) { nearer_done += 1u64 }
+        }
+        if nearer_done >= 32u64 { return }
+        d.lookups[at].candidates[b].asked = true
+        d.lookups[at].asked += 1u64
+        let args = std.bytes.Bytes.with_capacity(48u64)
+        let get = d.lookups[at].torrent != 0u64
+        args.push_str(if get { "9:info_hash20:" } else { "6:target20:" })
+        args.push_bytes(d.lookups[at].target)
+        let to = d.lookups[at].candidates[b].addr
+        let id = d.lookups[at].id
+        if query(mut d, to, if get { "get_peers" } else { "find_node" }, args, false, id, now) { d.lookups[at].waiting += 1u64 } else { return }
+    }
+}
+
+priv fn finish(mut d: Dht, at: u64, now: u64) needs { std.sys.Net } {
+    let l = d.lookups.swap_remove(at) ?? return
+    if l.torrent == 0u64 || l.announce_port == 0u16 { return }
+    let used = Vec.filled<bool>(l.tokens.len(), false)
+    for _round in 0u64..8u64 {
+        let best: Option<u64> = .None
+        for i in 0u64..l.tokens.len() {
+            if used[i] { continue }
+            let better = match best {
+                .Some(b) => closer(l.target, l.tokens[i].id, l.tokens[b].id)
+                .None => true
+            }
+            if better { best = .Some(i) }
+        }
+        let .Some(b) = best else { return }
+        used[b] = true
+        let args = std.bytes.Bytes.with_capacity(96u64)
+        args.push_str("9:info_hash20:")
+        args.push_bytes(l.target)
+        ht.bencode.push_str(mut args, "port")
+        ht.bencode.push_int(mut args, l.announce_port.to_i64())
+        ht.bencode.push_str(mut args, "token")
+        ht.bencode.push_bytes(mut args, l.tokens[b].value)
+        let _ = query(mut d, l.tokens[b].addr, "announce_peer", args, false, NO_LOOKUP, now)
+    }
+}
+
+/// Called about once a second.
+pub fn Dht.tick(mut d: Dht, now: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Random } {
+    if !d.seeds.is_empty() {
+        let seeds = std.mem.replace(mut d.seeds, [])
+        for i in 0u64..seeds.len() { d.ping(seeds[i], now) }
+    }
+    let late: Vec<u32> = []
+    d.pending.for_each({ k, q => if now > q.sent + TIMEOUT_MS { late.push(k) } })
+    for i in 0u64..late.len() {
+        let .Some(q) = d.pending.remove(late[i]) else { continue }
+        for j in 0u64..d.nodes.len() {
+            if d.nodes[j].addr == q.addr && d.nodes[j].failures < 9u8 { d.nodes[j].failures += 1u8 }
+        }
+        answered(mut d, q.lookup)
+    }
+    let at = 0u64
+    while at < d.lookups.len() {
+        advance(mut d, at, now)
+        if d.lookups[at].waiting == 0u64 { finish(mut d, at, now) } else { at += 1u64 }
+    }
+    if now < d.maintained + 60000u64 { return }
+    d.maintained = now
+    if now >= d.rotated + 300000u64 {
+        d.old_secret = std.mem.replace(mut d.secret, random(20u64))
+        d.rotated = now
+    }
+    let empty: Vec<str> = []
+    d.store.for_each_mut({ k, mut list =>
+        list.retain({ s => now < s.at + 1800000u64 })
+        if list.is_empty() { empty.push(k.clone()) }
+    })
+    for i in 0u64..empty.len() { let _ = d.store.remove(empty[i]) }
+    d.nodes.retain({ n => n.failures < 5u8 })
+    d.save()
+    if d.nodes.is_empty() { d.want_bootstrap = true }
+    let stale: Vec<ht.util.Addr> = []
+    for i in 0u64..d.nodes.len() { if now > d.nodes[i].seen + 900000u64 && stale.len() < 32u64 { stale.push(d.nodes[i].addr) } }
+    for i in 0u64..stale.len() { d.ping(stale[i], now) }
+    // A small table grows by looking for ourselves, a full one stays fresh by looking for random ids.
+    let target = if d.nodes.len() < 64u64 { d.id } else { ht.util.hash_at(random(20u64), 0u64) }
+    if stale.len() > 8u64 || d.nodes.len() < 64u64 { begin(mut d, target, NO_LOOKUP, 0u16, now) }
+}
+
+priv fn answered(mut d: Dht, lookup: u64) {
+    if lookup == NO_LOOKUP { return }
+    for i in 0u64..d.lookups.len() {
+        if d.lookups[i].id == lookup && d.lookups[i].waiting > 0u64 { d.lookups[i].waiting -= 1u64 }
+    }
+}
+
+/// The bootstrap names were resolved: ask those hosts, then look for ourselves.
+pub fn Dht.bootstrap(mut d: Dht, hosts: [ht.util.Addr], now: u64) needs { std.sys.Net } {
+    for i in 0u64..hosts.len() {
+        if hosts[i].v6 { continue }
+        let args = std.bytes.Bytes.with_capacity(40u64)
+        args.push_str("6:target20:")
+        args.push_bytes(d.id)
+        let _ = query(mut d, hosts[i], "find_node", args, false, NO_LOOKUP, now)
+    }
+}
+
+priv fn field(n: ht.bencode.Node, key: str) -> Option<[u8]> from { n } {
+    match n.dict_get(key) {
+        .Some(v) => v.as_bytes()
+        .None => .None
+    }
+}
+
+/// Handles one datagram; peers it brought are added to `found`.
+pub fn Dht.receive(mut d: Dht, data: [u8], from: ht.util.Addr, now: u64, mut found: Vec<Found>) needs { std.sys.Net } {
+    let msg = ht.bencode.parse(data) ?? return
+    let .Some(t) = field(msg, "t") else { return }
+    let .Some(y) = field(msg, "y") else { return }
+    if t.len() > 64u64 || y.len() != 1u64 { return }
+    if y[0u64] == 'q' {
+        respond(mut d, msg, t, from, now)
+        return
+    }
+    if t.len() != 4u64 { return }
+    let serial = ht.util.read_u32_be(t, 0u64)
+    let q = d.pending.get(serial) ?? return
+    if q.addr != from { return }
+    let _ = d.pending.remove(serial)
+    answered(mut d, q.lookup)
+    if y[0u64] != 'r' { return }
+    let .Some(r) = msg.dict_get("r") else { return }
+    let .Some(id) = field(r, "id") else { return }
+    if id.len() != 20u64 { return }
+    add_node(mut d, ht.util.hash_at(id, 0u64), from, now)
+    let nodes: Vec<Candidate> = []
+    if field(r, "nodes") is .Some(b) {
+        for i in 0u64..std.num.min(b.len() / 26u64, 32u64) {
+            let at = i * 26u64
+            let addr = ht.util.Addr.v4(ht.util.read_u32_be(b, at + 20u64), ht.util.read_u16_be(b, at + 24u64))
+            if addr.usable() { nodes.push(Candidate { id: ht.util.hash_at(b, at), addr, asked: false }) }
+        }
+    }
+    if q.lookup == NO_LOOKUP {
+        // Answers to the bootstrap question: get to know the nodes they named.
+        if d.nodes.len() < 64u64 { for i in 0u64..nodes.len() { d.ping(nodes[i].addr, now) } }
+        return
+    }
+    for l in 0u64..d.lookups.len() {
+        if d.lookups[l].id != q.lookup { continue }
+        for i in 0u64..nodes.len() {
+            if d.lookups[l].candidates.len() >= 512u64 { break }
+            let known = false
+            for k in 0u64..d.lookups[l].candidates.len() { if d.lookups[l].candidates[k].addr == nodes[i].addr { known = true } }
+            if !known && nodes[i].id != d.id { d.lookups[l].candidates.push(nodes[i]) }
+        }
+        let torrent = d.lookups[l].torrent
+        if torrent != 0u64 {
+            if field(r, "token") is .Some(tok) {
+                if tok.len() <= 256u64 { d.lookups[l].tokens.push(Token { id: ht.util.hash_at(id, 0u64), addr: from, value: tok.to_vec() }) }
+            }
+            if r.dict_get("values") is .Some(values) {
+                if values.value is .List(items) {
+                    for i in 0u64..std.num.min(items.len(), 200u64) {
+                        if items[i].as_bytes() is .Some(b) {
+                            if b.len() == 6u64 || b.len() == 18u64 {
+                                let peers = ht.wire.parse_compact(b, b.len() == 18u64)
+                                for p in 0u64..peers.len() { found.push(Found { torrent, addr: peers[p] }) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        advance(mut d, l, now)
+        if d.lookups[l].waiting == 0u64 { finish(mut d, l, now) }
+        return
+    }
+}
+
+priv fn token_for(secret: [u8], from: ht.util.Addr) -> [u8; 20] {
+    let b = std.bytes.Bytes.with_capacity(40u64)
+    from.push_ip(mut b)
+    b.push_bytes(secret)
+    std.crypto.sha1(b)
+}
+
+priv fn fault(mut d: Dht, to: ht.util.Addr, t: [u8], code: i64, text: str, now: u64) needs { std.sys.Net } {
+    let m = std.bytes.Bytes.with_capacity(64u64)
+    m.push_str("d1:el")
+    ht.bencode.push_int(mut m, code)
+    ht.bencode.push_str(mut m, text)
+    m.push_str("e1:t")
+    ht.bencode.push_bytes(mut m, t)
+    m.push_str("1:y1:ee")
+    let _ = send(mut d, to, m, now)
+}
+
+priv fn respond(mut d: Dht, msg: ht.bencode.Node, t: [u8], from: ht.util.Addr, now: u64) needs { std.sys.Net } {
+    let .Some(a) = msg.dict_get("a") else { return }
+    let .Some(q) = field(msg, "q") else { return }
+    let .Some(id) = field(a, "id") else { return }
+    if id.len() != 20u64 { return }
+    let method = std.text.from_utf8_lossy(q)
+    let r = std.bytes.Bytes.with_capacity(512u64)
+    r.push_str("d1:rd2:id20:")
+    r.push_bytes(d.id)
+    if method == "find_node" || method == "get_peers" {
+        let .Some(target) = field(a, if method == "find_node" { "target" } else { "info_hash" }) else { return }
+        if target.len() != 20u64 { return }
+        let near = closest(d, ht.util.hash_at(target, 0u64), 8u64)
+        r.push_str("5:nodes")
+        let packed = std.bytes.Bytes.with_capacity(208u64)
+        for i in 0u64..near.len() {
+            packed.push_bytes(near[i].id)
+            ht.wire.push_compact(mut packed, near[i].addr)
+        }
+        ht.bencode.push_bytes(mut r, packed)
+        if method == "get_peers" {
+            r.push_str("5:token20:")
+            r.push_bytes(token_for(d.secret, from))
+            let known = d.store.get(std.enc.hex_str(target)) ?? []
+            if !known.is_empty() {
+                r.push_str("6:valuesl")
+                for i in 0u64..std.num.min(known.len(), 50u64) {
+                    let one = std.bytes.Bytes.with_capacity(6u64)
+                    ht.wire.push_compact(mut one, known[i].addr)
+                    ht.bencode.push_bytes(mut r, one)
+                }
+                r.push_byte('e')
+            }
+        }
+    } else if method == "announce_peer" {
+        let .Some(hash) = field(a, "info_hash") else { return }
+        let .Some(tok) = field(a, "token") else { return }
+        if hash.len() != 20u64 { return }
+        if !ht.util.eq_bytes(tok, token_for(d.secret, from)) && !ht.util.eq_bytes(tok, token_for(d.old_secret, from)) {
+            fault(mut d, from, t, 203i64, "Invalid token", now)
+            return
+        }
+        let number = { let .Some(n) = a.dict_get("port") else { return }; n.as_int() ?? 0i64 }
+        let implied = match a.dict_get("implied_port") {
+            .Some(n) => (n.as_int() ?? 0i64) == 1i64
+            .None => false
+        }
+        let port = if implied { from.port.to_i64() } else { number }
+        if port < 1i64 || port > 65535i64 { return }
+        let key = std.enc.hex_str(hash)
+        if d.store.len() >= 4096u64 && !d.store.contains(key) { return }
+        let peer = ht.util.Addr { port: port.to_u16(), ..from }
+        let list = d.store.remove(key) ?? []
+        list.retain({ s => s.addr != peer })
+        if list.len() < 100u64 { list.push(Stored { addr: peer, at: now }) }
+        d.store.insert(key, move list)
+    } else if method != "ping" {
+        fault(mut d, from, t, 204i64, "Method Unknown", now)
+        return
+    }
+    r.push_str("e1:t")
+    ht.bencode.push_bytes(mut r, t)
+    r.push_str("1:y1:re")
+    let _ = send(mut d, from, r, now)
+    // Whoever asks is alive too; it joins the table once it answers us.
+    if d.nodes.len() < 200u64 && method != "announce_peer" && d.pending.len() < 256u64 {
+        let known = false
+        for i in 0u64..d.nodes.len() { if d.nodes[i].addr == from { known = true } }
+        if !known { d.ping(from, now) }
+    }
+}
+
+pub fn Dht.save(d: Dht) needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("d2:id20:")
+    b.push_bytes(d.id)
+    b.push_str("5:nodesl")
+    for i in 0u64..d.nodes.len() {
+        if d.nodes[i].failures >= 2u8 { continue }
+        b.push_str("d4:host")
+        ht.bencode.push_str(mut b, d.nodes[i].addr.ip_text())
+        b.push_str("4:port")
+        ht.bencode.push_int(mut b, d.nodes[i].addr.port.to_i64())
+        b.push_byte('e')
+    }
+    b.push_str("ee")
+    let _ = ht.util.save_file(d.file, std.bytes.Bytes.into_vec(move b))
+}

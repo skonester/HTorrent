@@ -1,0 +1,1112 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0.
+/// HTorrent's windows, drawn as they always looked: `draw` shows a `Gui`, `on` changes it. Nothing here touches files or
+/// the network; what has to be done outside goes into `Gui.out`, which `ht.main` carries out.
+namespace ht.gui
+
+const BACK: u32 = 0xf1f1f1u32
+const PANEL: u32 = 0xe6e6e6u32
+const BORDER: u32 = 0xc5c5c5u32
+const TEXT: u32 = 0x1f1f1fu32
+const HEADER: u32 = 0x3a3a3au32
+const GREEN: u32 = 0x008000u32
+const BLUE: u32 = 0x0000b0u32
+const GRAY: u32 = 0x808080u32
+const RED: u32 = 0xb22222u32
+const HINT: u32 = 0x8a8a8au32
+const WHITE: u32 = 0xffffffu32
+const ODD: u32 = 0xf8f8f8u32
+const TICK: u32 = 0x03dac6u32
+
+@derive(Copy, Eq)
+pub enum Win { Main, Search, Settings, Indexers, AddIndexer, Magnet, Trackers }
+
+@derive(Copy, Eq)
+pub enum Tab { Overview, Files, Trackers, Peers }
+
+/// The lists that scroll.
+@derive(Copy, Eq)
+pub enum Area { Torrents, Files, Trackers, Peers, Hits, Indexers }
+
+@derive(Copy, Eq)
+pub enum Menu {
+    None
+    All
+    Row { x: f32, y: f32 }
+    Category
+}
+
+@derive(Copy, Eq)
+pub enum Tool {
+    AddTorrent, AddMagnet, Start, Pause, Stop, Remove, Files, Search, Settings, StartAll, PauseAll, StopAll, Recheck, OpenFolder, CopyMagnet, AddTrackers, Reannounce
+}
+
+/// The text fields of the dialogs and the search box.
+@derive(Copy, Eq)
+pub enum Field {
+    Prompt, Query, Folder, Down, Up, Port, Ratio, Minutes, TrackerList, IpFilter, Watch, IndexerName, IndexerUrl, IndexerKey
+}
+
+@derive(Copy, Eq)
+pub enum Box { StartNew, Resume, PublicTrackers }
+
+pub enum Msg {
+    Tick
+    Quit
+    Nothing
+    Do(Tool)
+    Open(Menu)
+    Pick(str)
+    PickFiles(str)
+    Context { id: str, x: f32, y: f32 }
+    Show(Tab)
+    FileOn { ix: u64, on: bool }
+    Play(u64)
+    Scroll { area: Area, by: f32 }
+    ScrollTo { area: Area, at: f32 }
+    Find
+    InCategory(ht.search.Category)
+    Source(u64)
+    Sort(ht.search.Column)
+    Hit(u64)
+    Get(u64)
+    Info
+    EditIndexers
+    PickIndexer(u64)
+    NewIndexer
+    DropIndexer
+    Edit { field: Field, text: str }
+    Flip(Box)
+    SettingsTab(bool)
+    BrowseFor(Field)
+    Ok(Win)
+    Cancel(Win)
+    Focused(Win)
+}
+
+/// What a dialog's answer is for.
+pub enum Ask {
+    Plain
+    AddTorrents
+    Remove(str)
+    Folder(Field)
+}
+
+/// Things to do outside the window.
+pub enum Out {
+    Engine(ht.engine.Cmd)
+    App(ht.app.Do)
+    Dialog { kind: ht.os.Dialog, title: str, text: str, ask: Ask }
+}
+
+pub struct Gui {
+    pub view: ht.engine.View = ht.engine.View {}
+    pub board: ht.app.Board = ht.app.Board {}
+    /// The toolbar's icons once the main window has them, and the tick.
+    pub icons: Vec<ui.ImageId> = []
+    pub selected: str = ""
+    pub tab: Tab = .Overview
+    pub menu: Menu = .None
+    pub scroll: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    pub out: Vec<Out> = []
+    /// The window should read the engine and the board again.
+    pub stale: bool = true
+    pub search_open: bool = false
+    pub query: str = ""
+    pub category: ht.search.Category = .All
+    pub on: Vec<bool> = []
+    pub names: Vec<str> = []
+    pub sort: ht.search.Column = .Seeds
+    pub down: bool = true
+    /// The search results as shown: merged and sorted.
+    pub hits: Vec<ht.search.Hit> = []
+    pub hit: str = ""
+    pub settings_open: bool = false
+    pub torrents_tab: bool = false
+    pub form: ht.settings.Form = ht.settings.Form {}
+    pub indexers_open: bool = false
+    pub indexers: Vec<ht.settings.Indexer> = []
+    pub indexer: u64 = 0u64
+    pub new_open: bool = false
+    pub new_name: str = ""
+    pub new_url: str = ""
+    pub new_key: str = ""
+    pub magnet_open: bool = false
+    pub trackers_for: str = ""
+    pub prompt: str = ""
+    /// A window that was just opened: its first field gets the keyboard.
+    pub fresh: Option<Win> = .None
+}
+
+// ---- State ----
+
+pub fn Gui.row(g: Gui) -> Option<ht.engine.Row> {
+    for r in g.view.rows { if r.id == g.selected { return .Some(r.clone()) } }
+    .None
+}
+
+fn cap(word: str) -> str { "${word[0u64..1u64]}${ht.util.ascii_lower(word[1u64..word.len()])}" }
+
+pub fn status_text(r: ht.engine.Row) -> str { if r.error.is_empty() { cap(r.status.name()) } else { "Error: ${r.error}" } }
+
+/// The line at the bottom of the main window.
+pub fn Gui.status_line(g: Gui) -> str {
+    let active = 0u64
+    let down = 0u64
+    let up = 0u64
+    for r in g.view.rows {
+        if r.error.is_empty() && (r.status == .Downloading || r.status == .Seeding || r.status == .Metadata || r.status == .Initializing) { active += 1u64 }
+        down += r.down_speed
+        up += r.up_speed
+    }
+    let blocked = if g.view.ranges > 0u64 { " | Blocklist: ${g.view.ranges} ranges" } else { "" }
+    let engine = if !g.board.notice.is_empty() { g.board.notice.clone() }
+        else if !g.view.ready { "Starting engine" }
+        else { "DHT: ${g.view.nodes} nodes | Port: ${g.view.port}$blocked" }
+    "Active: $active/${g.view.rows.len()} | Down ${ht.util.format_bytes(down)}/s | Up ${ht.util.format_bytes(up)}/s | $engine"
+}
+
+fn hit_key(h: ht.search.Hit) -> str { "${h.source}|${h.title}|${h.link()}|${h.info}" }
+
+pub fn Gui.arrange(mut g: Gui) {
+    let rows = ht.search.merge(g.board.hits)
+    ht.search.sort(mut rows, g.sort, g.down)
+    g.hits = rows
+}
+
+/// Takes what the engine and the worker published.
+pub fn Gui.refresh(mut g: Gui, view: ht.engine.View, board: ht.app.Board) {
+    g.view = view.clone()
+    let fresh = board.hits_rev != g.board.hits_rev
+    let hits = std.mem.replace(mut g.board.hits, [])
+    g.board = board.clone()
+    if fresh { g.arrange() } else { g.board.hits = move hits }
+    // Sources keep their ticks when the list of indexers changes.
+    let names: Vec<str> = []
+    let on: Vec<bool> = []
+    for s in g.board.sources {
+        let tick = s.on
+        for i in 0u64..g.names.len() { if g.names[i] == s.name { tick = g.on[i] } }
+        names.push(s.name.clone())
+        on.push(tick)
+    }
+    g.names = names
+    g.on = on
+    if g.row().is_none() && !g.selected.is_empty() && g.view.ready { g.select("") }
+}
+
+fn Gui.select(mut g: Gui, id: str) {
+    if g.selected != id {
+        g.scroll[slot(.Files)] = 0.0
+        g.scroll[slot(.Trackers)] = 0.0
+        g.scroll[slot(.Peers)] = 0.0
+    }
+    g.selected = id.clone()
+    g.out.push(.Engine(.Watch(id.clone())))
+}
+
+pub fn slot(a: Area) -> u64 { match a { .Torrents => 0u64, .Files => 1u64, .Trackers => 2u64, .Peers => 3u64, .Hits => 4u64, .Indexers => 5u64 } }
+
+/// The files of the selected torrent that are shown, as places in the torrent.
+fn Gui.files(g: Gui) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0u64..g.view.detail.files.len() { if !g.view.detail.files[i].pad { out.push(i) } }
+    out
+}
+
+fn Gui.count(g: Gui, a: Area) -> u64 {
+    match a {
+        .Torrents => g.view.rows.len()
+        .Files => g.files().len()
+        .Trackers => g.view.detail.trackers.len()
+        .Peers => g.view.detail.peers.len()
+        .Hits => g.hits.len()
+        .Indexers => g.indexers.len()
+    }
+}
+
+/// Carries out what the user did. `cmds` can only ask for another look and for quitting, so tests can call this too.
+pub fn on(mut g: Gui, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Tick => g.stale = true
+        .Nothing => {}
+        .Quit => cmds.quit()
+        .Do(tool) => {
+            g.menu = .None
+            g.tool(tool)
+        }
+        .Open(m) => g.menu = m
+        .Pick(id) => {
+            g.menu = .None
+            g.select(id)
+        }
+        .PickFiles(id) => {
+            g.select(id)
+            g.tab = .Files
+        }
+        .Context { id, x, y } => {
+            g.select(id)
+            g.menu = .Row { x, y }
+        }
+        .Show(tab) => g.tab = tab
+        .FileOn { ix, on } => {
+            let flags: Vec<bool> = []
+            for i in 0u64..g.view.detail.files.len() {
+                if i == ix { g.view.detail.files[i].on = on }
+                flags.push(g.view.detail.files[i].on)
+            }
+            g.out.push(.Engine(.Select { id: g.selected.clone(), on: flags }))
+        }
+        .Play(ix) => {
+            if ix >= g.view.detail.files.len() { return }
+            let path = g.view.detail.files[ix].path.clone()
+            let cut = path.rfind("/") ?? 0u64
+            let title = if cut > 0u64 { path[(cut + 1u64)..path.len()].clone() } else { path }
+            g.out.push(.App(.Stream { url: "http://127.0.0.1:${g.view.api_port}/torrents/${g.selected}/stream/$ix", title }))
+        }
+        .Scroll { area, by } => {
+            let at = slot(area)
+            g.scroll[at] = std.num.min(std.num.max(g.scroll[at] + by, 0.0), g.count(area).to_f32())
+        }
+        .ScrollTo { area, at } => g.scroll[slot(area)] = at
+        .Find => {
+            g.hit = ""
+            g.scroll[slot(.Hits)] = 0.0
+            g.out.push(.App(.Search { text: g.query.clone(), category: g.category, on: g.on.clone() }))
+        }
+        .InCategory(c) => {
+            g.menu = .None
+            g.category = c
+        }
+        .Source(i) => if i < g.on.len() { g.on[i] = !g.on[i] }
+        .Sort(c) => {
+            if c == g.sort { g.down = !g.down } else {
+                g.sort = c
+                g.down = c != .Name && c != .From
+            }
+            g.arrange()
+        }
+        .Hit(i) => if i < g.hits.len() { g.hit = hit_key(g.hits[i]) }
+        .Get(i) => if i < g.hits.len() {
+            g.hit = hit_key(g.hits[i])
+            g.out.push(.App(.Download(g.hits[i].clone())))
+        }
+        .Info => if g.chosen() is .Some(i) { g.out.push(.App(.Browse(g.hits[i].info.clone()))) }
+        .EditIndexers => {
+            g.indexers = g.board.indexers.clone()
+            g.indexer = 0u64
+            g.indexers_open = true
+        }
+        .PickIndexer(i) => g.indexer = i
+        .NewIndexer => {
+            g.new_name = ""
+            g.new_url = ""
+            g.new_key = ""
+            g.new_open = true
+            g.fresh = .Some(.AddIndexer)
+        }
+        .DropIndexer => if g.indexer < g.indexers.len() {
+            ht.util.drop_at(mut g.indexers, g.indexer)
+            g.indexer = std.num.min(g.indexer, ht.util.sat_sub(g.indexers.len(), 1u64))
+        }
+        .Edit { field, text } => g.edit(field, text)
+        .Flip(b) => match b {
+            .StartNew => g.form.start_new = !g.form.start_new
+            .Resume => g.form.resume = !g.form.resume
+            .PublicTrackers => g.form.public_trackers = !g.form.public_trackers
+        }
+        .SettingsTab(t) => g.torrents_tab = t
+        .BrowseFor(f) => {
+            let from = if f == .Watch { g.form.watch.clone() } else { g.form.folder.clone() }
+            g.out.push(.Dialog { kind: .Folder, title: if f == .Watch { "Select Watch Folder" } else { "Select Download Folder" }, text: from, ask: .Folder(f) })
+        }
+        .Cancel(w) => g.close(w)
+        .Focused(w) => if g.fresh is .Some(f) && f == w {
+            g.fresh = .None
+            let root = ui.key("root")
+            cmds.focus(match w {
+                .Search => root.child("page").child("top").child("query")
+                .AddIndexer => root.child("name")
+                _ => root.child("prompt")
+            })
+        }
+        .Ok(w) => g.ok(w)
+    }
+    if !g.out.is_empty() { cmds.after(std.time.millis(70i64), .Tick) }
+}
+
+pub fn Gui.edit(mut g: Gui, field: Field, text: str) {
+    let t = text.clone()
+    match field {
+        .Prompt => g.prompt = t
+        .Query => g.query = t
+        .Folder => g.form.folder = t
+        .Down => g.form.down = t
+        .Up => g.form.up = t
+        .Port => g.form.port = t
+        .Ratio => g.form.ratio = t
+        .Minutes => g.form.minutes = t
+        .TrackerList => g.form.tracker_list = t
+        .IpFilter => g.form.ip_filter = t
+        .Watch => g.form.watch = t
+        .IndexerName => g.new_name = t
+        .IndexerUrl => g.new_url = t
+        .IndexerKey => g.new_key = t
+    }
+}
+
+fn Gui.close(mut g: Gui, w: Win) {
+    match w {
+        .Main => {}
+        .Search => {
+            g.search_open = false
+            if g.menu == .Category { g.menu = .None }
+        }
+        .Settings => g.settings_open = false
+        .Indexers => {
+            g.indexers_open = false
+            g.new_open = false
+        }
+        .AddIndexer => g.new_open = false
+        .Magnet => g.magnet_open = false
+        .Trackers => g.trackers_for = ""
+    }
+}
+
+fn Gui.wrong(mut g: Gui, title: str, text: str) { g.out.push(.Dialog { kind: .Error, title: title.clone(), text: text.clone(), ask: .Plain }) }
+
+/// OK in a dialog.
+fn Gui.ok(mut g: Gui, w: Win) {
+    match w {
+        .Magnet => if !g.prompt.trim().is_empty() { g.out.push(.App(.AddLink(g.prompt.clone()))) }
+        .Trackers => {
+            let have: Vec<str> = []
+            for t in g.view.detail.trackers { have.push(t.url.clone()) }
+            let urls: Vec<str> = []
+            for u in ht.util.words(g.prompt) { if ht.util.is_tracker_url(u) && !have.contains(u) && !urls.contains(u) { urls.push(u.clone()) } }
+            if g.prompt.trim().is_empty() {
+                g.close(w)
+                return
+            }
+            let n = urls.len()
+            if n > 0u64 { g.out.push(.Engine(.AddTrackers { id: g.trackers_for.clone(), urls })) }
+            g.out.push(.Dialog {
+                kind: .Info, title: "Add Trackers", ask: .Plain,
+                text: if n == 0u64 { "No new trackers (they may already be listed, or not start with http, https or udp)." } else { "Added $n trackers." },
+            })
+        }
+        .Settings => {
+            let (s, why) = g.form.check()
+            if !why.is_empty() {
+                g.wrong("HTorrent Settings", why)
+                return
+            }
+            g.out.push(.App(.Save(s)))
+        }
+        .AddIndexer => {
+            let url = g.new_url.trim().clone()
+            if !ht.settings.is_web(url) {
+                g.wrong("Add Torznab Indexer", "The address must start with http:// or https://")
+                return
+            }
+            let name = g.new_name.trim().clone()
+            g.indexers.push(ht.settings.Indexer { id: "", name: if name.is_empty() { ht.settings.host_of(url) } else { name }, url, key: g.new_key.trim().clone() })
+            g.indexer = g.indexers.len() - 1u64
+        }
+        .Indexers => g.out.push(.App(.Indexers(g.indexers.clone())))
+        _ => {}
+    }
+    g.close(w)
+}
+
+fn Gui.tool(mut g: Gui, t: Tool) {
+    let id = g.selected.clone()
+    match t {
+        .AddTorrent => g.out.push(.Dialog { kind: .Torrents, title: "Select Torrent Files", text: "", ask: .AddTorrents })
+        .AddMagnet => {
+            g.prompt = ""
+            g.magnet_open = true
+            g.fresh = .Some(.Magnet)
+        }
+        .Search => {
+            g.search_open = true
+            g.fresh = .Some(.Search)
+        }
+        .Settings => {
+            g.form = ht.settings.Form.of(g.board.settings)
+            g.torrents_tab = false
+            g.settings_open = true
+        }
+        .StartAll => g.out.push(.Engine(.StartAll))
+        .PauseAll => g.out.push(.Engine(.PauseAll))
+        .StopAll => g.out.push(.Engine(.StopAll))
+        _ => {}
+    }
+    let r = g.row() ?? return
+    match t {
+        .Start => g.out.push(.Engine(.Start(id)))
+        .Pause => g.out.push(.Engine(.Pause(id)))
+        .Stop => g.out.push(.Engine(.Stop(id)))
+        .Remove => g.out.push(.Dialog { kind: .Confirm, title: "Remove Torrent", text: "Remove the selected torrent from HTorrent? Downloaded files will stay on disk.", ask: .Remove(id) })
+        .Files => g.tab = .Files
+        .Recheck => g.out.push(.Engine(.Recheck(id)))
+        .OpenFolder => g.out.push(.App(.OpenFolder(r.root.clone())))
+        .CopyMagnet => g.out.push(.App(.CopyMagnet(r.magnet.clone())))
+        .Reannounce => g.out.push(.Engine(.Reannounce(id)))
+        .AddTrackers => {
+            g.prompt = ""
+            g.trackers_for = id
+            g.fresh = .Some(.Trackers)
+        }
+        _ => {}
+    }
+}
+
+/// A dialog closed with these answers (none when it was cancelled).
+pub fn Gui.answered(mut g: Gui, ask: Ask, got: Vec<str>) {
+    if got.is_empty() { return }
+    match ask {
+        .Plain => {}
+        .AddTorrents => g.out.push(.App(.AddFiles(got.clone())))
+        .Remove(id) => if got[0] == "yes" {
+            g.out.push(.Engine(.Remove(id.clone())))
+            if g.selected == id { g.select("") }
+        }
+        .Folder(f) => g.edit(f, got[0])
+    }
+}
+
+fn Gui.chosen(g: Gui) -> Option<u64> {
+    if g.hit.is_empty() { return .None }
+    for i in 0u64..g.hits.len() { if hit_key(g.hits[i]) == g.hit { return .Some(i) } }
+    .None
+}
+
+// ---- Drawing helpers ----
+
+fn color(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+
+fn ink(c: u32) -> ui.Style { ui.Style { color: .Some(color(c)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) } }
+
+fn strong(c: u32) -> ui.Style { ui.Style { color: .Some(color(c)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) } }
+
+fn fill(c: u32) -> ui.Style { ui.Style { bg: .Some(color(c)) } }
+
+fn framed(c: u32) -> ui.Style { ui.Style { bg: .Some(color(c)), border: .Some(color(BORDER)), border_w: 1.0, clip_children: true } }
+
+/// `text` cut to `w` points with "…" at its end.
+fn fit(mut v: ui.View<Msg>, text: str, w: f32, font: ui.Font) -> str {
+    if v.measure_text(text, font) <= w { return text.clone() }
+    let b: [u8] = text
+    let lo = 0u64
+    let hi = b.len()
+    while lo < hi {
+        let mid = (lo + hi + 1u64) / 2u64
+        let cut = mid
+        while cut > lo && cut < b.len() && (b[cut] & 0xc0u8) == 0x80u8 { cut -= 1u64 }
+        if cut == lo {
+            hi = mid - 1u64
+            continue
+        }
+        if v.measure_text("${text[0u64..cut]}…", font) <= w { lo = cut } else { hi = cut - 1u64 }
+        while hi > lo && hi < b.len() && (b[hi] & 0xc0u8) == 0x80u8 { hi -= 1u64 }
+    }
+    "${text[0u64..lo]}…"
+}
+
+/// One line of text in a cell `w` wide.
+fn cell(mut v: ui.View<Msg>, key: str, text: str, w: f32, look: ui.Style) {
+    let shown = fit(mut v, text, w - 8.0, look.font)
+    let st = v.style(look)
+    v.row(key, ui.Box { w: ui.Sizing.fixed(w), h: .Fill, align: .Center, pad: ui.Insets { left: 8.0 } }) { mut v => v.text("t", shown, st) }
+}
+
+fn button(mut v: ui.View<Msg>, key: str, text: str, on: bool, h: f32, icon: Option<ui.ImageId>, move msg: Msg) {
+    let st = v.style(if on {
+        ui.Style { radius: 4.0, hover_bg: .Some(ui.Color.from_rgb(0u32, 0.06)), pressed_bg: .Some(ui.Color.from_rgb(0u32, 0.14)) }
+    } else { ui.Style {} })
+    let look = v.style(ink(if on { TEXT } else { GRAY }))
+    let g = v.open_row(key, ui.Box { w: .Hug, h: ui.Sizing.fixed(h), min_w: 64.0, gap: 4.0, align: .Center, justify: .Center, pad: ui.Insets.xy(8.0, 0.0), style: st })
+    if on { v.on_click(move msg) }
+    if icon is .Some(id) { if !id.is_none() { v.image("i", ui.Size { w: 22.0, h: 22.0 }, id) } }
+    v.text("t", text, look)
+    v.end(move g)
+}
+
+/// A button without an icon, as the window's smaller ones.
+fn small(mut v: ui.View<Msg>, key: str, text: str, on: bool, move msg: Msg) { button(mut v, key, text, on, 22.0, .None, move msg) }
+
+fn gap(mut v: ui.View<Msg>, key: str, w: f32) { v.spacer(key, ui.Sizing.fixed(w), ui.Sizing.fixed(1.0)) }
+
+fn status_bar(mut v: ui.View<Msg>, text: str) {
+    let st = v.style(framed(0xf6f6f6u32))
+    let look = v.style(ink(TEXT))
+    let shown = fit(mut v, text, v.width() - 16.0, ink(TEXT).font)
+    v.row("status", ui.Box { h: ui.Sizing.fixed(22.0), align: .Center, pad: ui.Insets { left: 8.0 }, style: st }) { mut v => v.text("t", shown, look) }
+}
+
+/// A list with rows of one height: only the visible ones are drawn, with a scroll bar when they don't all fit.
+fn listing(mut v: ui.View<Msg>, area: Area, count: u64, row_h: f32, height: f32, scroll: f32, row: |mut ui.View<Msg>, u64| -> ()) {
+    let fits = std.num.max((height / row_h).to_u64(), 1u64)
+    let last = ht.util.sat_sub(count, fits)
+    let first = std.num.min(scroll.to_u64(), last)
+    let end = std.num.min(first + fits + 1u64, count)
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row("list", ui.Box { h: ui.Sizing.fixed(height), style: clip }) { mut v =>
+        v.on_input_masked(ui.InputMask.of(.Wheel), { move ev => match ev.kind {
+            // Three rows for each notch of the wheel.
+            .Wheel { dy, precise, .. } => {
+                let by = if precise { dy / row_h } else if dy > 0.0 { 3.0 } else { -3.0 }
+                let from = std.num.min(scroll, last.to_f32())
+                .Send(Msg.ScrollTo { area, at: std.num.min(std.num.max(from + by, 0.0), last.to_f32()) })
+            }
+            _ => .Pass
+        } })
+        v.col("rows", ui.Box { h: .Fill }) { mut v => for i in first..end { row(mut v, i) } }
+        if last > 0u64 {
+            let track = v.style(fill(0xf0f0f0u32))
+            let thumb = v.style(ui.Style { bg: .Some(color(0xc1c1c1u32)), radius: 3.0 })
+            let size = std.num.max(height * fits.to_f32() / count.to_f32(), 18.0)
+            let at = (height - size) * first.to_f32() / last.to_f32()
+            v.col("bar", ui.Box { w: ui.Sizing.fixed(10.0), h: .Fill, style: track }) { mut v =>
+                v.on_drag({ ev => match ev.kind {
+                    .Start => .Some(Msg.ScrollTo { area, at: ui.clamp01((ev.y - ev.rect.y - size / 2.0) / (height - size)) * last.to_f32() })
+                    .Move => .Some(Msg.ScrollTo { area, at: ui.clamp01((ev.y - ev.rect.y - size / 2.0) / (height - size)) * last.to_f32() })
+                    _ => .None
+                } })
+                v.spacer("above", ui.Sizing.fixed(10.0), ui.Sizing.fixed(at))
+                v.row("thumb", ui.Box { w: ui.Sizing.fixed(10.0), h: ui.Sizing.fixed(size), style: thumb }) { mut _v => {} }
+            }
+        }
+    }
+}
+
+/// Opens a menu's box at a place in the window, over a layer that closes it.
+fn menu_box(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, items: u64, body: |mut ui.View<Msg>| -> ()) {
+    let h = items.to_f32() * 26.0 + 10.0
+    let left = std.num.max(std.num.min(x, v.width() - w - 4.0), 0.0)
+    let top = std.num.max(std.num.min(y, v.height() - h - 4.0), 0.0)
+    let layer = v.style(ui.Style { overlay: true, pad: ui.Insets { left, top }, bg: .Some(ui.Color.from_rgb(0u32, 0.0)) })
+    let sheet = v.style(ui.Style { bg: .Some(color(WHITE)), border: .Some(color(BORDER)), border_w: 1.0, shadow_blur: 8.0, shadow_dy: 2.0, shadow_alpha: 0.25, pad: ui.Insets.xy(1.0, 5.0) })
+    v.key(.Escape, ui.Mods {}, .Open(.None))
+    v.stack("menu", ui.Box { h: .Fill, style: layer }) { mut v =>
+        v.on_input_masked(ui.InputMask.of(.Down), { move ev => .Send(Msg.Open(.None)) })
+        v.col("sheet", ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(h), style: sheet }) { mut v =>
+            v.on_input_masked(ui.InputMask.of(.Down), { move ev => .Pass })
+            body(mut v)
+        }
+    }
+}
+
+fn menu_item(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg) {
+    let st = v.style(ui.Style { hover_bg: .Some(color(0xe5f3ffu32)), pressed_bg: .Some(color(0xcce8ffu32)) })
+    let look = v.style(ink(TEXT))
+    let g = v.open_row(key, ui.Box { h: ui.Sizing.fixed(26.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: st })
+    v.on_input_masked(ui.InputMask.of(.Down), { move ev => .Send(msg.clone()) })
+    v.text("t", text, look)
+    v.end(move g)
+}
+
+// ---- The main window ----
+
+const COLUMNS: [f32; 6] = [350.0, 100.0, 120.0, 120.0, 120.0, 80.0]
+const HEADS: [str; 6] = ["Name", "Progress", "Down Speed", "Up Speed", "Status", "Peers"]
+
+pub fn draw(w: Win, g: Gui, mut v: ui.View<Msg>) {
+    match w {
+        .Main => draw_main(g, mut v)
+        .Search => draw_search(g, mut v)
+        .Settings => draw_settings(g, mut v)
+        .Indexers => draw_indexers(g, mut v)
+        .AddIndexer => draw_new_indexer(g, mut v)
+        .Magnet => draw_prompt(g, mut v, .Magnet, "Enter a magnet link, or the web address of a .torrent file")
+        .Trackers => draw_prompt(g, mut v, .Trackers, "Tracker addresses (separated by spaces or new lines)")
+    }
+}
+
+fn icon(g: Gui, at: u64) -> Option<ui.ImageId> { if at < g.icons.len() { .Some(g.icons[at]) } else { .None } }
+
+fn draw_main(g: Gui, mut v: ui.View<Msg>) {
+    let back = v.style(fill(BACK))
+    let row = g.row()
+    let one = row.is_some()
+    v.stack("root", ui.Box { h: .Fill, style: back }) { mut v =>
+        v.col("page", ui.Box { h: .Fill }) { mut v =>
+            let bar = v.style(fill(PANEL))
+            v.row("tools", ui.Box { h: ui.Sizing.fixed(34.0), align: .Center, style: bar }) { mut v =>
+                gap(mut v, "g0", 2.0)
+                button(mut v, "add", "Add Torrent", true, 30.0, icon(g, 1u64), .Do(.AddTorrent))
+                gap(mut v, "g1", 4.0)
+                button(mut v, "magnet", "Add Magnet", true, 30.0, icon(g, 2u64), .Do(.AddMagnet))
+                gap(mut v, "g2", 12.0)
+                button(mut v, "start", "Start", one, 30.0, icon(g, 5u64), .Do(.Start))
+                gap(mut v, "g3", 4.0)
+                button(mut v, "pause", "Pause", one, 30.0, icon(g, 6u64), .Do(.Pause))
+                gap(mut v, "g4", 4.0)
+                button(mut v, "stop", "Stop", one, 30.0, icon(g, 7u64), .Do(.Stop))
+                gap(mut v, "g5", 4.0)
+                button(mut v, "remove", "Remove", one, 30.0, icon(g, 8u64), .Do(.Remove))
+                gap(mut v, "g6", 12.0)
+                button(mut v, "files", "Files", one, 30.0, icon(g, 0u64), .Do(.Files))
+                gap(mut v, "g7", 12.0)
+                button(mut v, "search", "Search", true, 22.0, .None, .Do(.Search))
+                gap(mut v, "g8", 2.0)
+                button(mut v, "all", "All Torrents ▾", !g.view.rows.is_empty(), 22.0, .None, .Open(.All))
+                button(mut v, "settings", "Settings...", true, 30.0, icon(g, 4u64), .Do(.Settings))
+            }
+            let edge = v.style(fill(BORDER))
+            v.row("edge", ui.Box { h: ui.Sizing.fixed(1.0), style: edge }) { mut _v => {} }
+            let look = v.style(ink(TEXT))
+            let hint = fit(mut v, "Download Path: ${g.board.settings.folder}  |  Select a torrent for details; double-click for files", v.width() - 24.0, ink(TEXT).font)
+            v.row("path", ui.Box { h: ui.Sizing.fixed(33.0), align: .Center, pad: ui.Insets { left: 12.0, top: 6.0 } }) { mut v => v.text("t", hint, look) }
+            draw_table(g, mut v)
+            draw_details(g, row, mut v)
+            status_bar(mut v, g.status_line())
+        }
+        match g.menu {
+            .None => {}
+            .Category => {}
+            // Under its button: the toolbar's widths up to there are always the same.
+            .All => menu_box(mut v, 700.0, 30.0, 130.0, 3u64) { mut v =>
+                menu_item(mut v, "a", "Start All", .Do(.StartAll))
+                menu_item(mut v, "b", "Pause All", .Do(.PauseAll))
+                menu_item(mut v, "c", "Stop All", .Do(.StopAll))
+            }
+            .Row { x, y } => menu_box(mut v, x, y, 210.0, 10u64) { mut v =>
+                menu_item(mut v, "a", "Start", .Do(.Start))
+                menu_item(mut v, "b", "Pause", .Do(.Pause))
+                menu_item(mut v, "c", "Stop", .Do(.Stop))
+                menu_item(mut v, "d", "Recheck Files", .Do(.Recheck))
+                menu_item(mut v, "e", "Files", .Do(.Files))
+                menu_item(mut v, "f", "Open Download Folder", .Do(.OpenFolder))
+                menu_item(mut v, "g", "Copy Magnet Link", .Do(.CopyMagnet))
+                menu_item(mut v, "h", "Add Trackers...", .Do(.AddTrackers))
+                menu_item(mut v, "i", "Ask Trackers for More Peers", .Do(.Reannounce))
+                menu_item(mut v, "j", "Remove Torrent", .Do(.Remove))
+            }
+        }
+    }
+}
+
+fn row_ink(r: ht.engine.Row) -> u32 {
+    if !r.error.is_empty() { return 0u32 }
+    match r.status {
+        .Downloading => GREEN
+        .Metadata => GREEN
+        .Seeding => BLUE
+        .Stopped => GRAY
+        .Paused => GRAY
+        .Error => RED
+        _ => 0u32
+    }
+}
+
+fn draw_table(g: Gui, mut v: ui.View<Msg>) {
+    let height = std.num.max(v.height() - 325.0, 24.0)
+    v.row("table", ui.Box { h: ui.Sizing.fixed(height), pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        let frame = v.style(framed(WHITE))
+        v.col("frame", ui.Box { h: .Fill, pad: ui.Insets.all(1.0), style: frame }) { mut v =>
+            let head = v.style(fill(0xeaeaeau32))
+            v.row("head", ui.Box { h: ui.Sizing.fixed(24.0), align: .Center, style: head }) { mut v =>
+                for i in 0u64..6u64 { cell(mut v, HEADS[i], HEADS[i], COLUMNS[i], strong(HEADER)) }
+            }
+            listing(mut v, .Torrents, g.view.rows.len(), 22.0, height - 26.0, g.scroll[slot(.Torrents)]) { mut v, i =>
+                let r = g.view.rows[i].clone()
+                let back = v.style(fill(if r.id == g.selected { 0xdcebfau32 } else if i % 2u64 == 0u64 { WHITE } else { ODD }))
+                v.row_ix(i, ui.Box { h: ui.Sizing.fixed(22.0), align: .Center, style: back }) { mut v =>
+                    v.on_input_masked(ui.InputMask.of(.Down), { move ev => match ev.kind {
+                        .Down { button, clicks } => if button == .Right { .Send(Msg.Context { id: r.id.clone(), x: ev.rect.x + ev.x, y: ev.rect.y + ev.y }) }
+                            else if clicks == 2u32 { .Send(Msg.PickFiles(r.id.clone())) }
+                            else { .Send(Msg.Pick(r.id.clone())) }
+                        _ => .Pass
+                    } })
+                    let look = ink(row_ink(r))
+                    cell(mut v, "name", r.name, COLUMNS[0], look)
+                    cell(mut v, "progress", "${ht.util.two_decimals(r.progress)}%", COLUMNS[1], look)
+                    cell(mut v, "down", "${ht.util.format_bytes(r.down_speed)}/s", COLUMNS[2], look)
+                    cell(mut v, "up", "${ht.util.format_bytes(r.up_speed)}/s", COLUMNS[3], look)
+                    cell(mut v, "status", status_text(r), COLUMNS[4], look)
+                    cell(mut v, "peers", "${r.peers}", COLUMNS[5], look)
+                }
+            }
+        }
+    }
+}
+
+fn line(mut v: ui.View<Msg>, key: str, text: str, w: f32) {
+    let st = v.style(ink(TEXT))
+    let shown = fit(mut v, text, w, ink(TEXT).font)
+    v.text(key, shown, st)
+}
+
+fn draw_details(g: Gui, row: Option<ht.engine.Row>, mut v: ui.View<Msg>) {
+    let wide = v.width() - 24.0
+    v.row("details", ui.Box { h: ui.Sizing.fixed(235.0), pad: ui.Insets.xy(12.0, 6.0) }) { mut v =>
+        let frame = v.style(framed(WHITE))
+        v.col("frame", ui.Box { h: .Fill, pad: ui.Insets.all(1.0), style: frame }) { mut v =>
+            let .Some(r) = row else {
+                let st = v.style(ink(GRAY))
+                v.row("none", ui.Box { pad: ui.Insets { left: 9.0, top: 16.0 } }) { mut v => v.text("t", "Select a torrent to see its files, trackers, and peers", st) }
+                return
+            }
+            let title = ui.Style { color: .Some(color(TEXT)), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }
+            let name = fit(mut v, r.name, wide - 20.0, title.font)
+            let title_st = v.style(title)
+            v.row("title", ui.Box { h: ui.Sizing.fixed(27.0), align: .Center, pad: ui.Insets.xy(9.0, 0.0) }) { mut v => v.text("t", name, title_st) }
+            let panel = v.style(fill(PANEL))
+            v.row("tabs", ui.Box { h: ui.Sizing.fixed(48.0), style: panel }) { mut v =>
+                tab(mut v, "Overview", g.tab == .Overview, .Show(.Overview))
+                tab(mut v, "Files", g.tab == .Files, .Show(.Files))
+                tab(mut v, "Trackers", g.tab == .Trackers, .Show(.Trackers))
+                tab(mut v, "Peers", g.tab == .Peers, .Show(.Peers))
+            }
+            // The engine may still show the torrent chosen before.
+            let same = g.view.detail.id == r.id
+            v.col("body", ui.Box { h: .Fill, pad: ui.Insets.all(8.0) }) { mut v => match g.tab {
+                .Overview => draw_overview(g, r, same, wide - 20.0, mut v)
+                .Files => draw_files(g, same, wide - 18.0, mut v)
+                .Trackers => draw_trackers(g, same, wide - 18.0, mut v)
+                .Peers => {
+                    let n = if same { g.view.detail.peers.len() } else { 0u64 }
+                    if n == 0u64 { line(mut v, "none", "No peers connected", wide) }
+                    listing(mut v, .Peers, n, 18.0, 126.0, g.scroll[slot(.Peers)]) { mut v, i =>
+                        v.row_ix(i, ui.Box { h: ui.Sizing.fixed(18.0), align: .Center }) { mut v => line(mut v, "t", g.view.detail.peers[i], wide - 40.0) }
+                    }
+                }
+            } }
+        }
+    }
+}
+
+fn tab(mut v: ui.View<Msg>, text: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { hover_bg: .Some(ui.Color.from_rgb(0u32, 0.04)), pressed_bg: .Some(ui.Color.from_rgb(0u32, 0.08)) })
+    let look = v.style(ink(if on { TEXT } else { 0x6a6a6au32 }))
+    let mark = v.style(fill(if on { TEXT } else { 0xcdcdcdu32 }))
+    let g = v.open_col(text, ui.Box { h: .Fill, style: st })
+    v.on_click(move msg)
+    v.row("label", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("t", text, look) }
+    v.row("mark", ui.Box { h: ui.Sizing.fixed(if on { 2.0 } else { 1.0 }), style: mark }) { mut _v => {} }
+    v.end(move g)
+}
+
+fn draw_overview(g: Gui, r: ht.engine.Row, same: bool, wide: f32, mut v: ui.View<Msg>) {
+    let seeded = if r.seeded_s > 0u64 { "  •  Seeded ${ht.util.format_duration(r.seeded_s)}" } else { "" }
+    v.col("lines", ui.Box { gap: 3.0 }) { mut v =>
+        line(mut v, "a", "${status_text(r)}  •  ${ht.util.two_decimals(r.progress)}%  •  ${r.peers} peers", wide)
+        line(mut v, "b", "Down ${ht.util.format_bytes(r.down_speed)}/s  •  Up ${ht.util.format_bytes(r.up_speed)}/s", wide)
+        line(mut v, "c", "Transferred: ${ht.util.format_bytes(r.down)} down, ${ht.util.format_bytes(r.up)} up  •  Ratio ${ht.util.two_decimals(r.ratio)}$seeded", wide)
+        line(mut v, "d", "Folder: ${r.root}", wide)
+    }
+    v.row("buttons", ui.Box { pad: ui.Insets { top: 4.0 } }) { mut v =>
+        small(mut v, "open", "Open Folder", true, .Do(.OpenFolder))
+        small(mut v, "check", "Recheck Files", same && g.view.detail.ready, .Do(.Recheck))
+        small(mut v, "copy", "Copy Magnet Link", true, .Do(.CopyMagnet))
+    }
+}
+
+/// The tick box of the file list.
+fn tick(mut v: ui.View<Msg>, key: str, on: bool, move msg: Msg) {
+    let look = v.style(if on { ui.Style { bg: .Some(color(TICK)), radius: 2.0, color: .Some(color(WHITE)), font: ui.Font.sized(13.0, ui.FACE_BOLD) } }
+        else { ui.Style { border: .Some(color(0x757575u32)), border_w: 2.0, radius: 2.0 } })
+    let g = v.open_row(key, ui.Box { w: ui.Sizing.fixed(18.0), h: ui.Sizing.fixed(18.0), align: .Center, justify: .Center, style: look })
+    v.on_click(move msg)
+    if on { v.text("t", "✓", look) }
+    v.end(move g)
+}
+
+fn draw_files(g: Gui, same: bool, wide: f32, mut v: ui.View<Msg>) {
+    if !same || !g.view.detail.ready {
+        line(mut v, "none", "Waiting for torrent metadata", wide)
+        return
+    }
+    let shown = g.files()
+    listing(mut v, .Files, shown.len(), 28.0, 126.0, g.scroll[slot(.Files)]) { mut v, k =>
+        let i = shown[k]
+        let f = g.view.detail.files[i].clone()
+        v.row_ix(k, ui.Box { h: ui.Sizing.fixed(28.0), align: .Center, pad: ui.Insets { left: 3.0, right: 6.0 }, gap: 9.0 }) { mut v =>
+            tick(mut v, "on", f.on, .FileOn { ix: i, on: !f.on })
+            v.row("path", ui.Box { h: .Fill, align: .Center }) { mut v => line(mut v, "t", f.path, wide - 230.0) }
+            let size = v.style(ink(HEADER))
+            v.text("size", ht.util.format_bytes(f.size), size)
+            small(mut v, "play", "Stream", true, .Play(i))
+        }
+    }
+}
+
+fn draw_trackers(g: Gui, same: bool, wide: f32, mut v: ui.View<Msg>) {
+    v.row("tools", ui.Box { h: ui.Sizing.fixed(24.0), align: .Center }) { mut v =>
+        small(mut v, "add", "Add Trackers...", true, .Do(.AddTrackers))
+        small(mut v, "ask", "Ask for More Peers Now", true, .Do(.Reannounce))
+        if same && g.view.detail.private {
+            let look = v.style(ink(HEADER))
+            v.row("private", ui.Box { w: .Hug, pad: ui.Insets { left: 8.0 } }) { mut v => v.text("t", "Private torrent: only its own trackers, no DHT", look) }
+        }
+    }
+    let n = if same { g.view.detail.trackers.len() } else { 0u64 }
+    if n == 0u64 {
+        line(mut v, "none", "No trackers listed for this torrent", wide)
+        return
+    }
+    listing(mut v, .Trackers, n, 20.0, 102.0, g.scroll[slot(.Trackers)]) { mut v, i =>
+        let t = g.view.detail.trackers[i].clone()
+        v.row_ix(i, ui.Box { h: ui.Sizing.fixed(20.0), align: .Center }) { mut v =>
+            let url = v.style(ink(if t.added { HEADER } else { TEXT }))
+            let state = ink(if t.state.starts_with("Working") { GREEN } else if t.state.is_empty() { GRAY } else { RED })
+            let name = fit(mut v, if t.added { "${t.url}  (added)" } else { t.url.clone() }, wide - 345.0, state.font)
+            v.row("url", ui.Box { h: .Fill, align: .Center }) { mut v => v.text("t", name, url) }
+            cell(mut v, "state", if t.state.is_empty() { "Not asked yet" } else { t.state.clone() }, 320.0, state)
+        }
+    }
+}
+
+// ---- Dialogs and the search window ----
+
+fn entry(mut v: ui.View<Msg>, field: Field, key: str, label: str, value: str) {
+    let st = v.style(ui.Style { bg: .Some(color(WHITE)), border: .Some(color(BORDER)), border_w: 1.0, color: .Some(color(TEXT)), pad: ui.Insets.xy(6.0, 0.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    v.field(key, label, value, ui.FieldSpec { h: ui.Sizing.fixed(24.0), style: st }, { move text => Msg.Edit { field, text } })
+}
+
+/// A gray dialog button with a border.
+fn plain(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(color(0xe1e1e1u32)), hover_bg: .Some(color(0xe5f1fbu32)), pressed_bg: .Some(color(0xcce4f7u32)), border: .Some(color(0xadadadu32)), border_w: 1.0 })
+    let look = v.style(ink(TEXT))
+    let g = v.open_row(key, ui.Box { w: .Hug, h: ui.Sizing.fixed(26.0), min_w: 80.0, align: .Center, justify: .Center, pad: ui.Insets.xy(10.0, 0.0), style: st })
+    v.on_click(move msg)
+    v.text("t", text, look)
+    v.end(move g)
+}
+
+/// OK and Cancel at a dialog's bottom right, also on Enter and Escape.
+fn finish(mut v: ui.View<Msg>, w: Win) {
+    v.key(.Enter, ui.Mods {}, .Ok(w))
+    v.key(.Escape, ui.Mods {}, .Cancel(w))
+    v.row("finish", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+        plain(mut v, "ok", "OK", .Ok(w))
+        plain(mut v, "cancel", "Cancel", .Cancel(w))
+    }
+}
+
+fn sheet(mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let back = v.style(fill(BACK))
+    v.col("root", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(14.0), style: back }) { mut v => body(mut v) }
+}
+
+fn draw_prompt(g: Gui, mut v: ui.View<Msg>, w: Win, text: str) {
+    sheet(mut v) { mut v =>
+        line(mut v, "text", text, 600.0)
+        entry(mut v, .Prompt, "prompt", text, g.prompt)
+        v.spacer("space", .Fill, .Fill)
+        finish(mut v, w)
+    }
+}
+
+fn hint(mut v: ui.View<Msg>, key: str, text: str) {
+    let st = v.style(ink(0x666666u32))
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+fn check(mut v: ui.View<Msg>, key: str, text: str, on: bool, move msg: Msg) {
+    let look = v.style(ink(TEXT))
+    let frame = v.style(ui.Style { bg: .Some(color(WHITE)), border: .Some(color(HEADER)), border_w: 1.0 })
+    let dot = v.style(fill(TEXT))
+    let g = v.open_row(key, ui.Box { w: .Hug, h: ui.Sizing.fixed(18.0), gap: 6.0, align: .Center })
+    v.on_click(move msg)
+    v.row("box", ui.Box { w: ui.Sizing.fixed(12.0), h: ui.Sizing.fixed(12.0), align: .Center, justify: .Center, style: frame }) { mut v =>
+        if on { v.row("dot", ui.Box { w: ui.Sizing.fixed(6.0), h: ui.Sizing.fixed(6.0), style: dot }) { mut _v => {} } }
+    }
+    v.text("t", text, look)
+    v.end(move g)
+}
+
+fn label(mut v: ui.View<Msg>, key: str, text: str) { line(mut v, key, text, 600.0) }
+
+fn draw_settings(g: Gui, mut v: ui.View<Msg>) {
+    let f = g.form.clone()
+    sheet(mut v) { mut v =>
+        let panel = v.style(fill(PANEL))
+        v.row("tabs", ui.Box { h: ui.Sizing.fixed(30.0), style: panel }) { mut v =>
+            tab(mut v, "General", !g.torrents_tab, .SettingsTab(false))
+            tab(mut v, "Torrents", g.torrents_tab, .SettingsTab(true))
+        }
+        v.col("page", ui.Box { gap: 5.0, h: .Fill }) { mut v =>
+            if !g.torrents_tab {
+                label(mut v, "l1", "Download folder")
+                v.row("r1", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    entry(mut v, .Folder, "folder", "Download folder", f.folder)
+                    plain(mut v, "browse", "Browse...", .BrowseFor(.Folder))
+                }
+                label(mut v, "l2", "Download limit (KiB/s, 0 = unlimited)")
+                entry(mut v, .Down, "down", "Download limit", f.down)
+                label(mut v, "l3", "Upload limit (KiB/s, 0 = unlimited)")
+                entry(mut v, .Up, "up", "Upload limit", f.up)
+                check(mut v, "start", "Start new torrents automatically", f.start_new, .Flip(.StartNew))
+                check(mut v, "resume", "Resume active torrents when HTorrent opens", f.resume, .Flip(.Resume))
+            } else {
+                label(mut v, "l1", "Incoming port (0 = random each launch)")
+                entry(mut v, .Port, "port", "Incoming port", f.port)
+                label(mut v, "l2", "Stop seeding at ratio (0 = keep seeding)")
+                entry(mut v, .Ratio, "ratio", "Stop seeding at ratio", f.ratio)
+                label(mut v, "l3", "Stop seeding after minutes (0 = keep seeding)")
+                entry(mut v, .Minutes, "minutes", "Stop seeding after minutes", f.minutes)
+                hint(mut v, "h3", "Seeding stops at whichever limit comes first. Starting a torrent again after that keeps it seeding until you pause it.")
+                check(mut v, "public", "Add public trackers to public torrents (never to private ones)", f.public_trackers, .Flip(.PublicTrackers))
+                label(mut v, "l4", "Tracker list address (optional)")
+                entry(mut v, .TrackerList, "list", "Tracker list address", f.tracker_list)
+                hint(mut v, "h4", "A plain-text list with one tracker per line, fetched once a day; for example ngosang/trackerslist on GitHub.")
+                label(mut v, "l5", "IP blocklist address (optional)")
+                entry(mut v, .IpFilter, "block", "IP blocklist address", f.ip_filter)
+                hint(mut v, "h5", "Peers in the listed ranges are never connected. P2P, eMule .dat and CIDR lists work, plain or gzip/zip; fetched once a week.")
+                label(mut v, "l6", "Watch folder (optional)")
+                v.row("r6", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    entry(mut v, .Watch, "watch", "Watch folder", f.watch)
+                    plain(mut v, "browse", "Browse...", .BrowseFor(.Watch))
+                }
+                hint(mut v, "h6", "New .torrent files saved there are added by themselves, checked every 30 seconds.")
+                if !g.board.lists.is_empty() { hint(mut v, "now", "Now: ${g.board.lists}") }
+            }
+        }
+        finish(mut v, .Settings)
+    }
+}
+
+fn draw_indexers(g: Gui, mut v: ui.View<Msg>) {
+    sheet(mut v) { mut v =>
+        hint(mut v, "intro", "Search your own indexers through Jackett or Prowlarr. Copy an indexer's Torznab feed address and the API key from their web page; HTorrent searches it next to the built-in sources.")
+        let frame = v.style(framed(WHITE))
+        v.col("frame", ui.Box { h: ui.Sizing.fixed(180.0), pad: ui.Insets.all(1.0), style: frame }) { mut v =>
+            listing(mut v, .Indexers, g.indexers.len(), 22.0, 178.0, g.scroll[slot(.Indexers)]) { mut v, i =>
+                let back = v.style(fill(if i == g.indexer { 0xcce4f7u32 } else { WHITE }))
+                v.row_ix(i, ui.Box { h: ui.Sizing.fixed(22.0), align: .Center, pad: ui.Insets { left: 6.0 }, style: back }) { mut v =>
+                    v.on_click(.PickIndexer(i))
+                    line(mut v, "t", "${g.indexers[i].name}  —  ${g.indexers[i].url}", 490.0)
+                }
+            }
+        }
+        v.row("tools", ui.Box { gap: 8.0, justify: .Center }) { mut v =>
+            plain(mut v, "add", "Add...", .NewIndexer)
+            plain(mut v, "remove", "Remove", .DropIndexer)
+        }
+        v.spacer("space", .Fill, .Fill)
+        finish(mut v, .Indexers)
+    }
+}
+
+fn draw_new_indexer(g: Gui, mut v: ui.View<Msg>) {
+    sheet(mut v) { mut v =>
+        label(mut v, "l1", "Name (optional)")
+        entry(mut v, .IndexerName, "name", "Name", g.new_name)
+        label(mut v, "l2", "Torznab address (from Jackett's or Prowlarr's indexer list)")
+        entry(mut v, .IndexerUrl, "url", "Torznab address", g.new_url)
+        label(mut v, "l3", "API key")
+        entry(mut v, .IndexerKey, "key", "API key", g.new_key)
+        v.spacer("space", .Fill, .Fill)
+        finish(mut v, .AddIndexer)
+    }
+}
+
+fn columns(wide: f32) -> Vec<(ht.search.Column, f32)> { [(.Name, std.num.max(wide - 370.0, 100.0)), (.Size, 90.0), (.Seeds, 70.0), (.Peers, 70.0), (.From, 140.0)] }
+
+fn width_of(cols: Vec<(ht.search.Column, f32)>, i: u64) -> f32 {
+    let (_, w) = cols[i]
+    w
+}
+
+fn draw_search(g: Gui, mut v: ui.View<Msg>) {
+    let back = v.style(fill(BACK))
+    let wide = v.width() - 26.0
+    let chosen = g.chosen()
+    v.key(.Enter, ui.Mods {}, .Find)
+    v.stack("root", ui.Box { h: .Fill, style: back }) { mut v =>
+        v.col("page", ui.Box { h: .Fill }) { mut v =>
+            v.row("top", ui.Box { h: ui.Sizing.fixed(38.0), align: .Center, gap: 6.0, pad: ui.Insets { left: 12.0, right: 12.0, top: 6.0 } }) { mut v =>
+                entry(mut v, .Query, "query", "Search torrents...", g.query)
+                small(mut v, "category", "Category: ${g.category.label()} ▾", true, .Open(.Category))
+                small(mut v, "find", if g.board.searching { "Searching..." } else { "Search" }, true, .Find)
+            }
+            // Sources go on further lines when they don't fit on one.
+            let lines: Vec<Vec<u64>> = [[]]
+            let used = 60.0
+            for i in 0u64..g.board.sources.len() {
+                let w = v.measure_text(source_label(g, i), ink(TEXT).font) + 32.0
+                if used + w > wide && !lines[lines.len() - 1u64].is_empty() {
+                    lines.push([])
+                    used = 0.0
+                }
+                used += w
+                lines[lines.len() - 1u64].push(i)
+            }
+            if used + 150.0 > wide { lines.push([]) }
+            let look = v.style(ink(TEXT))
+            for k in 0u64..lines.len() {
+                v.row_at("sources", k, ui.Box { h: ui.Sizing.fixed(24.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                    if k == 0u64 { v.text("label", "Sources:", look) }
+                    for i in lines[k] { check(mut v, "s$i", source_label(g, i), i < g.on.len() && g.on[i], .Source(i)) }
+                    if k + 1u64 == lines.len() { small(mut v, "indexers", "Torznab Indexers...", true, .EditIndexers) }
+                }
+            }
+            let height = std.num.max(v.height() - 38.0 - 24.0 * lines.len().to_f32() - 6.0 - 30.0 - 22.0, 60.0)
+            v.row("table", ui.Box { h: ui.Sizing.fixed(height), pad: ui.Insets { left: 12.0, right: 12.0, top: 2.0 } }) { mut v => draw_hits(g, wide, height - 2.0, mut v) }
+            v.row("tools", ui.Box { h: ui.Sizing.fixed(30.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                let gray = v.style(ink(HINT))
+                small(mut v, "get", "Download Selected", chosen.is_some(), .Get(chosen ?? 0u64))
+                small(mut v, "info", "Open Info Page", if chosen is .Some(i) { !g.hits[i].info.is_empty() } else { false }, .Info)
+                v.spacer("gap", ui.Sizing.fixed(8.0), ui.Sizing.fixed(1.0))
+                v.text("hint", "Double-click a result to download it", gray)
+            }
+            v.spacer("space", .Fill, .Fill)
+            status_bar(mut v, g.board.search_status)
+        }
+        if g.menu == .Category {
+            menu_box(mut v, v.width() - 230.0, 34.0, 120.0, 12u64) { mut v =>
+                for c in ht.search.categories() { menu_item(mut v, c.label(), c.label(), .InCategory(c)) }
+            }
+        }
+    }
+}
+
+fn source_label(g: Gui, i: u64) -> str {
+    let s = g.board.sources[i].clone()
+    if s.note.is_empty() { s.name } else { "${s.name} (${s.note})" }
+}
+
+fn number(n: i64) -> str { if n < 0i64 { "?" } else { "$n" } }
+
+fn draw_hits(g: Gui, wide: f32, height: f32, mut v: ui.View<Msg>) {
+    let frame = v.style(framed(WHITE))
+    let cols = columns(wide)
+    v.col("frame", ui.Box { h: .Fill, pad: ui.Insets.all(1.0), style: frame }) { mut v =>
+        let head = v.style(fill(0xeaeaeau32))
+        v.row("head", ui.Box { h: ui.Sizing.fixed(24.0), style: head }) { mut v =>
+            for c in cols {
+                let (col, w) = c
+                let arrow = if col == g.sort { if g.down { " ▼" } else { " ▲" } } else { "" }
+                let look = strong(HEADER)
+                v.row(col.title(), ui.Box { w: ui.Sizing.fixed(w), h: .Fill }) { mut v =>
+                    v.on_click(.Sort(col))
+                    cell(mut v, "t", "${col.title()}$arrow", w, look)
+                }
+            }
+        }
+        if g.hits.is_empty() {
+            let gray = v.style(ink(HINT))
+            v.row("none", ui.Box { h: ui.Sizing.fixed(height - 26.0), align: .Center, justify: .Center }) { mut v =>
+                v.text("t", if g.board.searching { "Searching..." } else { "No results" }, gray)
+            }
+            return
+        }
+        listing(mut v, .Hits, g.hits.len(), 22.0, height - 26.0, g.scroll[slot(.Hits)]) { mut v, i =>
+            let h = g.hits[i].clone()
+            let back = v.style(fill(if hit_key(h) == g.hit { 0xcce4f7u32 } else if i % 2u64 == 0u64 { WHITE } else { ODD }))
+            v.row_ix(i, ui.Box { h: ui.Sizing.fixed(22.0), align: .Center, style: back }) { mut v =>
+                v.on_input_masked(ui.InputMask.of(.Down), { move ev => match ev.kind {
+                    .Down { button, clicks } => if button != .Left { .Pass } else if clicks == 2u32 { .Send(Msg.Get(i)) } else { .Send(Msg.Hit(i)) }
+                    _ => .Pass
+                } })
+                cell(mut v, "name", h.title, width_of(cols, 0u64), ink(TEXT))
+                cell(mut v, "size", if h.size > 0i64 { ht.util.format_bytes(h.size.to_u64()) } else { "?" }, width_of(cols, 1u64), ink(TEXT))
+                cell(mut v, "seeds", number(h.seeds), width_of(cols, 2u64), ink(if h.seeds > 0i64 { GREEN } else { GRAY }))
+                cell(mut v, "peers", number(h.peers), width_of(cols, 3u64), ink(TEXT))
+                cell(mut v, "from", h.source, width_of(cols, 4u64), ink(HEADER))
+            }
+        }
+    }
+}

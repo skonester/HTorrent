@@ -1,0 +1,201 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0.
+/// Just enough HTML and XML reading for the search sources: find elements by tag, read attributes and text.
+namespace ht.markup
+
+pub struct Element {
+    /// What stands in the opening tag after its name.
+    pub attrs: str
+    pub inner: str
+}
+
+fn at(text: str, part: str, from: u64) -> u64 { std.text.find_from(text, part, from) ?? text.len() }
+
+/// Where the tag that opens at `from` ends (its ">"), skipping quoted attribute values.
+fn tag_end(b: [u8], from: u64) -> u64 {
+    let quote = 0u8
+    let i = from
+    while i < b.len() {
+        let c = b[i]
+        if quote != 0u8 { if c == quote { quote = 0u8 } }
+        else if c == '"' || c == 39u8 { quote = c }
+        else if c == '>' { return i }
+        i += 1u64
+    }
+    b.len()
+}
+
+fn ends_name(b: [u8], i: u64) -> bool { i >= b.len() || b[i] == '>' || b[i] == '/' || b[i] <= 32u8 }
+
+/// Every `tag` element in `text`, in order. Elements of the same tag inside one another count as one.
+pub fn elements(text: str, tag: str) -> Vec<Element> {
+    let out: Vec<Element> = []
+    let b: [u8] = text
+    let open = "<$tag"
+    let shut = "</$tag"
+    let i = at(text, open, 0u64)
+    while i < b.len() {
+        let name_end = i + open.len()
+        if !ends_name(b, name_end) {
+            i = at(text, open, name_end)
+            continue
+        }
+        let gt = tag_end(b, name_end)
+        if gt >= b.len() { break }
+        if b[gt - 1u64] == '/' {
+            out.push(Element { attrs: text[name_end..(gt - 1u64)].clone(), inner: "" })
+            i = at(text, open, gt)
+            continue
+        }
+        // The closing tag that belongs to it.
+        let depth = 1u64
+        let scan = gt + 1u64
+        let end = b.len()
+        while scan < b.len() {
+            let c = at(text, shut, scan)
+            let o = at(text, open, scan)
+            if c >= b.len() { break }
+            if o < c {
+                if ends_name(b, o + open.len()) {
+                    let g = tag_end(b, o)
+                    if g < b.len() && b[g - 1u64] != '/' { depth += 1u64 }
+                }
+                scan = o + open.len()
+            } else {
+                if ends_name(b, c + shut.len()) { depth -= 1u64 }
+                scan = c + shut.len()
+                if depth == 0u64 {
+                    end = c
+                    break
+                }
+            }
+        }
+        out.push(Element { attrs: text[name_end..gt].clone(), inner: text[(gt + 1u64)..end].clone() })
+        i = at(text, open, end)
+    }
+    out
+}
+
+pub fn first(text: str, tag: str) -> Option<Element> {
+    let all = elements(text, tag)
+    if all.is_empty() { .None } else { .Some(all[0].clone()) }
+}
+
+pub fn Element.attr(e: Element, name: str) -> Option<str> {
+    let b: [u8] = e.attrs
+    let i = 0u64
+    while i < b.len() {
+        while i < b.len() && (b[i] <= 32u8 || b[i] == '/') { i += 1u64 }
+        let start = i
+        while i < b.len() && b[i] != '=' && b[i] > 32u8 { i += 1u64 }
+        let key = e.attrs[start..i].clone()
+        while i < b.len() && b[i] <= 32u8 { i += 1u64 }
+        if i >= b.len() || b[i] != '=' {
+            if key == name { return .Some("") }
+            continue
+        }
+        i += 1u64
+        while i < b.len() && b[i] <= 32u8 { i += 1u64 }
+        let from = i
+        let to = i
+        if i < b.len() && (b[i] == '"' || b[i] == 39u8) {
+            let quote = b[i]
+            from = i + 1u64
+            i = from
+            while i < b.len() && b[i] != quote { i += 1u64 }
+            to = i
+            i = std.num.min(i + 1u64, b.len())
+        } else {
+            while i < b.len() && b[i] > 32u8 { i += 1u64 }
+            to = i
+        }
+        let value = e.attrs[from..to].clone()
+        if key == name { return .Some(decode(value)) }
+    }
+    .None
+}
+
+pub fn Element.has_class(e: Element, name: str) -> bool {
+    for c in ht.util.words(e.attr("class") ?? "") { if c == name { return true } }
+    false
+}
+
+/// The text without tags, with entities decoded and white space collapsed.
+pub fn plain(inner: str) -> str {
+    let trimmed = inner.trim().clone()
+    if trimmed.starts_with("<![CDATA[") {
+        let end = at(trimmed, "]]>", 9u64)
+        return trimmed[9u64..end].trim().clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    let b: [u8] = trimmed
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == '<' {
+            i = tag_end(b, i) + 1u64
+            continue
+        }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+    let words = ht.util.words(decode(std.bytes.Bytes.into_str_lossy(move out)))
+    let text = std.bytes.Bytes.with_capacity(64u64)
+    for k in 0u64..words.len() {
+        if k > 0u64 { text.push_byte(' ') }
+        text.push_str(words[k])
+    }
+    std.bytes.Bytes.into_str_lossy(move text)
+}
+
+/// Decodes character entities: the named ones that occur in titles and links, and numbers.
+pub fn decode(text: str) -> str {
+    if ht.util.find(text, "&").is_none() { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let b: [u8] = text
+    let i = 0u64
+    while i < b.len() {
+        if b[i] == '&' {
+            let end = i + 1u64
+            while end < b.len() && end < i + 12u64 && b[end] != ';' && b[end] != '&' && b[end] > 32u8 && b[end] < 128u8 { end += 1u64 }
+            if end < b.len() && b[end] == ';' {
+                let code = entity(text[(i + 1u64)..end])
+                if code != 0u32 {
+                    ht.settings.push_code(mut out, code)
+                    i = end + 1u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(b[i])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn entity(name: str) -> u32 {
+    if name == "amp" { return 38u32 }
+    if name == "lt" { return 60u32 }
+    if name == "gt" { return 62u32 }
+    if name == "quot" { return 34u32 }
+    if name == "apos" { return 39u32 }
+    if name == "nbsp" { return 32u32 }
+    if name == "ndash" { return 8211u32 }
+    if name == "mdash" { return 8212u32 }
+    if name == "lsquo" { return 8216u32 }
+    if name == "rsquo" { return 8217u32 }
+    if name == "ldquo" { return 8220u32 }
+    if name == "rdquo" { return 8221u32 }
+    if name == "hellip" { return 8230u32 }
+    if !name.starts_with("#") { return 0u32 }
+    let b: [u8] = name
+    let hex = b.len() > 1u64 && (b[1] == 'x' || b[1] == 'X')
+    let v = 0u32
+    let i = if hex { 2u64 } else { 1u64 }
+    if i >= b.len() || b.len() > 9u64 { return 0u32 }
+    while i < b.len() {
+        let d = ht.util.hex_val(b[i])
+        if d < 0i32 || (!hex && d > 9i32) { return 0u32 }
+        v = v * (if hex { 16u32 } else { 10u32 }) + d.to_u32()
+        i += 1u64
+    }
+    if v >= 0x110000u32 || (v >= 0xd800u32 && v < 0xe000u32) { 0u32 } else { v }
+}

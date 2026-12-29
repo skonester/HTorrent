@@ -1,0 +1,300 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0. Follows HTorrent's Kotlin Metainfo.kt, which adapted
+// rqbit/crates/librqbit_core (Copyright 2021 Igor Katson, Apache-2.0; see RQBIT-NOTICE.md).
+/// .torrent files and magnet links.
+namespace ht.metainfo
+
+pub const MAX_TORRENT_FILE: u64 = 33554432u64
+pub const MAX_PIECE_LEN: u64 = 33554432u64
+pub const BLOCK_LEN: u32 = 16384u32
+const MAX_TOTAL: u64 = 1125899906842624u64
+
+@derive(Show)
+pub struct MetaError { pub message: str }
+
+@derive(Eq)
+pub struct FileEntry {
+    /// Path below the download folder, with `/` between components. The torrent's name comes first when it has a folder.
+    pub path: str
+    pub offset: u64
+    pub size: u64
+    pub padding: bool
+}
+
+pub struct Metainfo {
+    pub info_hash: ht.util.InfoHash
+    pub name: str
+    pub piece_length: u32
+    pub total_length: u64
+    pub num_pieces: u32
+    pub piece_hashes: Vec<u8>
+    pub files: Vec<FileEntry>
+    pub tiers: Vec<Vec<str>>
+    pub nodes: Vec<(str, u16)>
+    pub private: bool
+    pub raw_info: Vec<u8>
+}
+
+/// The part of a piece that lies in one file.
+@derive(Copy)
+pub struct Part {
+    pub file: u64
+    pub file_offset: u64
+    pub piece_offset: u64
+    pub len: u64
+}
+
+pub fn Metainfo.piece_size(m: Metainfo, piece: u32) -> u32 {
+    let start = piece.to_u64() * m.piece_length.to_u64()
+    if start >= m.total_length { return 0u32 }
+    std.num.min(m.total_length - start, m.piece_length.to_u64()).to_u32()
+}
+
+pub fn Metainfo.piece_hash(m: Metainfo, piece: u32) -> [u8; 20] { ht.util.hash_at(m.piece_hashes, piece.to_u64() * 20u64) }
+
+/// The files that bytes `offset..offset+len` of the torrent lie in, padding included.
+pub fn Metainfo.parts(m: Metainfo, offset: u64, len: u64) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let end = offset + len
+    // The last file that starts at or before `offset`.
+    let lo = 0u64
+    let hi = m.files.len()
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) / 2u64
+        if m.files[mid].offset <= offset { lo = mid } else { hi = mid }
+    }
+    for i in lo..m.files.len() {
+        let from = m.files[i].offset
+        if from >= end { break }
+        let a = std.num.max(from, offset)
+        let b = std.num.min(from + m.files[i].size, end)
+        if b > a { out.push(Part { file: i, file_offset: a - from, piece_offset: a - offset, len: b - a }) }
+    }
+    out
+}
+
+/// First and last piece a file touches; `.None` for an empty one.
+pub fn Metainfo.file_pieces(m: Metainfo, file: u64) -> Option<(u32, u32)> {
+    if m.files[file].size == 0u64 { return .None }
+    let pl = m.piece_length.to_u64()
+    .Some(((m.files[file].offset / pl).to_u32(), ((m.files[file].offset + m.files[file].size - 1u64) / pl).to_u32()))
+}
+
+/// The .torrent file, with the info dictionary's exact bytes so the hash stays the same.
+pub fn Metainfo.torrent_bytes(m: Metainfo) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(m.raw_info.len() + 1024u64)
+    out.push_str("d13:announce-listl")
+    for i in 0u64..m.tiers.len() {
+        out.push_byte('l')
+        for j in 0u64..m.tiers[i].len() { ht.bencode.push_str(mut out, m.tiers[i][j]) }
+        out.push_byte('e')
+    }
+    out.push_str("e4:info")
+    out.push_bytes(m.raw_info)
+    out.push_byte('e')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn bad(message: str) -> MetaError { MetaError { message: message.clone() } }
+
+/// Refuses names that would leave the download folder or that Windows can't store.
+pub fn safe_component(s: str) -> bool {
+    let b: [u8] = s
+    if s.trim().is_empty() || s == "." || s == ".." || b.len() > 255u64 { return false }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 32u8 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' { return false }
+    }
+    if b[b.len() - 1u64] == '.' || b[b.len() - 1u64] == ' ' { return false }
+    let dot = s.find(".") ?? s.len()
+    let stem = ht.util.ascii_lower(s[0u64..dot].trim_end())
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return false }
+    let t: [u8] = stem
+    !(t.len() == 4u64 && (stem.starts_with("com") || stem.starts_with("lpt")) && t[3u64] >= '1' && t[3u64] <= '9')
+}
+
+priv fn text_of(n: ht.bencode.Node) -> Option<str> {
+    match n.as_bytes() {
+        .Some(b) => .Some(std.text.from_utf8_lossy(b))
+        .None => .None
+    }
+}
+
+priv fn component(n: ht.bencode.Node) -> str fails { MetaError } {
+    let s = text_of(n) ?? fail bad("Invalid path in the torrent")
+    if !safe_component(s) { fail bad("Unsafe torrent path component") }
+    s
+}
+
+priv fn size_of(n: ht.bencode.Node, key: str) -> u64 fails { MetaError } {
+    let .Some(v) = n.dict_get(key) else { fail bad("Missing file length") }
+    let len = v.as_int() ?? -1i64
+    if len < 0i64 || len.to_u64() > MAX_TOTAL { fail bad("Invalid file length") }
+    len.to_u64()
+}
+
+pub fn parse_torrent(data: [u8]) -> Metainfo fails { MetaError } {
+    if data.len() > MAX_TORRENT_FILE { fail bad("The torrent file is too large") }
+    let root = try { ht.bencode.parse(data)? } catch { _ => fail bad("That isn't a valid .torrent file") }
+    let .Some(info) = root.dict_get("info") else { fail bad("The torrent file has no info dictionary") }
+    let tiers: Vec<Vec<str>> = []
+    if root.dict_get("announce-list") is .Some(list) {
+        if list.value is .List(rows) {
+            for i in 0u64..rows.len() {
+                let tier: Vec<str> = []
+                if rows[i].value is .List(urls) {
+                    for j in 0u64..urls.len() { if text_of(urls[j]) is .Some(u) { tier.push(move u) } }
+                }
+                if !tier.is_empty() { tiers.push(move tier) }
+            }
+        }
+    }
+    if tiers.is_empty() {
+        if root.dict_get("announce") is .Some(a) {
+            if text_of(a) is .Some(u) { tiers.push([u]) }
+        }
+    }
+    let meta = parse_info(data[info.start..info.end], tiers)?
+    if root.dict_get("nodes") is .Some(list) {
+        if list.value is .List(rows) {
+            for i in 0u64..std.num.min(rows.len(), 64u64) {
+                if rows[i].value is .List(pair) {
+                    if pair.len() == 2u64 {
+                        let port = pair[1u64].as_int() ?? 0i64
+                        if text_of(pair[0u64]) is .Some(host) {
+                            if port > 0i64 && port < 65536i64 { meta.nodes.push((host, port.to_u16())) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    meta
+}
+
+/// The info dictionary alone: from a .torrent file, or sent by peers for a magnet link.
+pub fn parse_info(raw: [u8], tiers: Vec<Vec<str>>) -> Metainfo fails { MetaError } {
+    let info = try { ht.bencode.parse(raw)? } catch { _ => fail bad("Invalid info dictionary") }
+    let name = match info.dict_get("name.utf-8") {
+        .Some(n) => component(n)?
+        .None => match info.dict_get("name") {
+            .Some(n) => component(n)?
+            .None => fail bad("Missing torrent name")
+        }
+    }
+    let pl = match info.dict_get("piece length") {
+        .Some(v) => v.as_int() ?? 0i64
+        .None => fail bad("Missing piece length")
+    }
+    if pl < 1i64 || pl.to_u64() > MAX_PIECE_LEN { fail bad("Invalid piece length") }
+    let hashes: Vec<u8> = match info.dict_get("pieces") {
+        .Some(v) => match v.as_bytes() {
+            .Some(b) => b.to_vec()
+            .None => fail bad("Invalid piece hashes")
+        }
+        .None => fail bad("This engine requires v1 or hybrid torrent metadata")
+    }
+    let files: Vec<FileEntry> = []
+    let offset = 0u64
+    if info.dict_get("files") is .Some(list) {
+        let .List(rows) = list.value else { fail bad("Invalid file list") }
+        for i in 0u64..rows.len() {
+            let size = size_of(rows[i], "length")?
+            let path = name.clone()
+            let key = if rows[i].dict_get("path.utf-8").is_some() { "path.utf-8" } else { "path" }
+            let .Some(p) = rows[i].dict_get(key) else { fail bad("Invalid path") }
+            let .List(names) = p.value else { fail bad("Invalid path") }
+            if names.is_empty() { fail bad("Invalid path") }
+            for j in 0u64..names.len() {
+                path.push("/")
+                path.push(component(names[j])?)
+            }
+            let padding = match rows[i].dict_get("attr") {
+                .Some(a) => (text_of(a) ?? "").contains("p")
+                .None => false
+            }
+            files.push(FileEntry { path, offset, size, padding })
+            offset += size
+            if offset > MAX_TOTAL { fail bad("The torrent is too large") }
+        }
+    } else {
+        offset = size_of(info, "length")?
+        files.push(FileEntry { path: name.clone(), offset: 0u64, size: offset, padding: false })
+    }
+    if files.is_empty() { fail bad("The torrent has no files") }
+    let seen: Set<str> = Set.with_capacity(files.len())
+    for i in 0u64..files.len() {
+        if !seen.insert(ht.util.ascii_lower(files[i].path)) { fail bad("The torrent names a file twice") }
+    }
+    let plen = pl.to_u64()
+    let pieces = (offset + plen - 1u64) / plen
+    if hashes.len() % 20u64 != 0u64 || hashes.len() / 20u64 != pieces { fail bad("Piece hashes do not match torrent size") }
+    let private = match info.dict_get("private") {
+        .Some(v) => (v.as_int() ?? 0i64) == 1i64
+        .None => false
+    }
+    Metainfo {
+        info_hash: ht.util.InfoHash { bytes: std.crypto.sha1(raw) },
+        name, piece_length: plen.to_u32(), total_length: offset, num_pieces: pieces.to_u32(),
+        piece_hashes: move hashes, files: move files, tiers: tiers.clone(), nodes: [], private, raw_info: raw.to_vec(),
+    }
+}
+
+pub struct Magnet {
+    pub info_hash: ht.util.InfoHash
+    pub name: Option<str>
+    pub trackers: Vec<str>
+    /// The files to download (`so=`); `.None` means all.
+    pub only: Option<Vec<u64>>
+}
+
+pub fn parse_magnet(link: str) -> Magnet fails { MetaError } {
+    let text = link.trim()
+    if !ht.util.ascii_lower(text).starts_with("magnet:") { fail bad("Expected a magnet link") }
+    let q = text.find("?") ?? fail bad("The magnet link has no torrent hash")
+    let hash: Option<ht.util.InfoHash> = .None
+    let name: Option<str> = .None
+    let trackers: Vec<str> = []
+    let only: Option<Vec<u64>> = .None
+    let query = text[(q + 1u64)..text.len()].clone()
+    let fields = query.split("&")
+    for field in fields {
+        let eq = field.find("=") ?? continue
+        let key = ht.util.percent_decode(field[0u64..eq], true)
+        let value = ht.util.percent_decode(field[(eq + 1u64)..field.len()], true)
+        if key == "xt" && hash.is_none() && ht.util.ascii_lower(value).starts_with("urn:btih:") {
+            let h = value[9u64..value.len()]
+            hash = if h.len() == 32u64 { ht.util.InfoHash.from_base32(h) } else { ht.util.InfoHash.from_hex(h) }
+            if hash.is_none() { fail bad("Invalid info hash") }
+        } else if key == "dn" && name.is_none() {
+            name = .Some(value)
+        } else if key == "tr" && !trackers.contains(value) && trackers.len() < 200u64 {
+            trackers.push(value)
+        } else if key == "so" && only.is_none() {
+            only = .Some(parse_selection(value)?)
+        }
+    }
+    let .Some(info_hash) = hash else { fail bad("This engine requires a BitTorrent v1 or hybrid magnet (btih)") }
+    Magnet { info_hash, name, trackers: move trackers, only: move only }
+}
+
+priv fn parse_selection(text: str) -> Vec<u64> fails { MetaError } {
+    let out: Vec<u64> = []
+    for range in text.split(",") {
+        let dash = range.find("-") ?? range.len()
+        let first = std.num.parse_u64(range[0u64..dash]) ?? fail bad("Invalid file selection")
+        let last = if dash < range.len() { std.num.parse_u64(range[(dash + 1u64)..range.len()]) ?? fail bad("Invalid file selection") } else { first }
+        if last < first || last > 100000u64 || out.len() > 200000u64 { fail bad("Invalid file selection") }
+        for i in first..(last + 1u64) { out.push(i) }
+    }
+    out
+}
+
+/// A link for sharing: the hash, the name and up to 20 trackers.
+pub fn magnet_link(hash: ht.util.InfoHash, name: str, trackers: [str]) -> str {
+    let out = "magnet:?xt=urn:btih:${hash.to_hex()}&dn=${ht.util.percent_encode_raw(name)}"
+    for i in 0u64..std.num.min(trackers.len(), 20u64) {
+        out.push("&tr=")
+        out.push(ht.util.percent_encode_raw(trackers[i]))
+    }
+    out
+}

@@ -1,0 +1,424 @@
+// Adapted from bloodtorrent's sys.blood (https://github.com/Illyism/bloodtorrent). Copyright (c) 2026 Ilias Ism, MIT License.
+// Modified for HTorrent by Skonester on 2026-12-28. Licensed under GPL-3.0; see BLOODTORRENT-NOTICE.md.
+namespace ht.util
+
+/// 20-byte BitTorrent SHA-1 info hash.
+@derive(Copy, Eq)
+pub struct InfoHash {
+    pub bytes: [u8; 20]
+}
+
+pub fn InfoHash.zero() -> InfoHash {
+    InfoHash { bytes: [0u8; 20] }
+}
+
+pub fn InfoHash.to_hex(h: InfoHash) -> str {
+    std.enc.hex_str(h.bytes)
+}
+
+pub fn InfoHash.from_hex(s: str) -> Option<InfoHash> {
+    if s.len() != 40u64 {
+        return .None
+    }
+    let out: [u8; 20] = [0u8; 20]
+    let ok = try {
+        let n = std.enc.hex_decode(s, mut out)?
+        n == 20u64
+    } catch {
+        _ => false,
+    }
+    if ok { .Some(InfoHash { bytes: out }) } else { .None }
+}
+
+/// Decode 32-character RFC 4648 base32 (used in older magnet links) into a 20-byte InfoHash.
+pub fn InfoHash.from_base32(s: str) -> Option<InfoHash> {
+    if s.len() != 32u64 {
+        return .None
+    }
+    let out: [u8; 20] = [0u8; 20]
+    let bitbuf: u64 = 0u64
+    let bits: u64 = 0u64
+    let oi: u64 = 0u64
+    let raw: [u8] = s
+    for i in 0u64..32u64 {
+        let c = raw[i]
+        let val: u64 = if c >= 'A' && c <= 'Z' {
+            (c - 'A').to_u64()
+        } else if c >= 'a' && c <= 'z' {
+            (c - 'a').to_u64()
+        } else if c >= '2' && c <= '7' {
+            (c - '2').to_u64() + 26u64
+        } else {
+            return .None
+        }
+        bitbuf = (bitbuf << 5u64) | val
+        bits += 5u64
+        if bits >= 8u64 {
+            bits -= 8u64
+            out[oi] = ((bitbuf >> bits) & 255u64).to_u8()
+            oi += 1u64
+        }
+    }
+    if oi == 20u64 { .Some(InfoHash { bytes: out }) } else { .None }
+}
+
+pub fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'a' + (n - 10u8) }
+}
+
+/// Percent-encode arbitrary bytes for BitTorrent HTTP tracker queries (`info_hash`, `peer_id`).
+pub fn percent_encode_raw(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 3u64)
+    for i in 0u64..data.len() {
+        let b = data[i]
+        let safe = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_nibble(b >> 4u8))
+            out.push_byte(hex_nibble(b & 15u8))
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_i32()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a').to_i32() + 10i32
+    } else if b >= 'A' && b <= 'F' {
+        (b - 'A').to_i32() + 10i32
+    } else {
+        -1i32
+    }
+}
+
+/// Percent-decode a URL query value (`+` treated as space when `plus_space` is true).
+pub fn percent_decode(s: str, plus_space: bool) -> str {
+    let raw: [u8] = s
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if plus_space && b == '+' {
+            out.push_byte(' ')
+            i += 1u64
+        } else if b == '%' && i + 2u64 < n {
+            let hi = hex_val(raw[i + 1u64])
+            let lo = hex_val(raw[i + 2u64])
+            if hi >= 0i32 && lo >= 0i32 {
+                out.push_byte(((hi << 4i32) | lo).to_u8())
+                i += 3u64
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Parse an IPv4 dotted-quad string like `"127.0.0.1"` into a `u32` host-order address.
+pub fn parse_ipv4(s: str) -> Option<u32> {
+    let parts = s.split(".")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    for i in 0u64..4u64 {
+        let p = parts[i]
+        if p.is_empty() || p.len() > 3u64 {
+            return .None
+        }
+        let v = try { std.num.parse_u64(p)? } catch { _ => return .None }
+        if v > 255u64 {
+            return .None
+        }
+        acc = (acc << 8u32) | v.to_u32()
+    }
+    .Some(acc)
+}
+
+pub fn format_ipv4(ip: u32) -> str {
+    let a = (ip >> 24u32) & 255u32
+    let b = (ip >> 16u32) & 255u32
+    let c = (ip >> 8u32) & 255u32
+    let d = ip & 255u32
+    "$a.$b.$c.$d"
+}
+
+pub fn is_loopback_v4(ip: u32) -> bool {
+    ((ip >> 24u32) & 255u32) == 127u32
+}
+
+/// Parsed `host:port` endpoint.
+pub struct HostPort {
+    pub host: str
+    pub port: u16
+}
+
+/// Parsed URL (`scheme://host[:port][/path[?query]]`).
+pub struct ParsedUrl {
+    pub scheme: str
+    pub host: str
+    pub port: u16
+    pub path_and_query: str
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Push a JSON-escaped string including surrounding quotes into `out`.
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_nibble(b >> 4u8))
+            out.push_byte(hex_nibble(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn read_u32_be(buf: [u8], at: u64) -> u32 {
+    (buf[at].to_u32() << 24u32)
+        | (buf[at + 1u64].to_u32() << 16u32)
+        | (buf[at + 2u64].to_u32() << 8u32)
+        | buf[at + 3u64].to_u32()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn read_u16_be(buf: [u8], at: u64) -> u16 {
+    (buf[at].to_u16() << 8u16) | buf[at + 1u64].to_u16()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn read_u64_be(buf: [u8], at: u64) -> u64 {
+    (read_u32_be(buf, at).to_u64() << 32u64) | read_u32_be(buf, at + 4u64).to_u64()
+}
+
+/// An IPv4 or IPv6 endpoint. IPv4 sits in the low 32 bits of `lo`.
+@derive(Copy, Eq, Hash)
+pub struct Addr {
+    pub hi: u64
+    pub lo: u64
+    pub port: u16
+    pub v6: bool
+}
+
+pub fn Addr.v4(ip: u32, port: u16) -> Addr { Addr { hi: 0u64, lo: ip.to_u64(), port, v6: false } }
+
+/// An address from 16 network-order bytes. IPv4-mapped ones (::ffff:a.b.c.d) become IPv4.
+pub fn Addr.from_v6_bytes(b: [u8], at: u64, port: u16) -> Addr {
+    let hi = read_u64_be(b, at)
+    let lo = read_u64_be(b, at + 8u64)
+    if hi == 0u64 && (lo >> 32u64) == 0xffffu64 {
+        return Addr.v4((lo & 0xffffffffu64).to_u32(), port)
+    }
+    Addr { hi, lo, port, v6: true }
+}
+
+pub fn Addr.push_ip(a: Addr, mut out: std.bytes.Bytes) {
+    if a.v6 {
+        out.push_u64_be(a.hi)
+        out.push_u64_be(a.lo)
+    } else {
+        out.push_u32_be(a.lo.to_u32())
+    }
+}
+
+pub fn Addr.to_socket(a: Addr) -> std.sys.SocketAddr {
+    if !a.v6 { return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(a.lo.to_u32()), a.port) }
+    let raw = std.bytes.Bytes.with_capacity(16u64)
+    a.push_ip(mut raw)
+    let o: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { o[i] = raw.byte(i) }
+    std.sys.SocketAddr.v6(std.sys.Ipv6Addr.from_octets(o), a.port)
+}
+
+pub fn Addr.from_socket(s: std.sys.SocketAddr) -> Addr {
+    match s.ip() {
+        .V4(ip) => Addr.v4(ip.bits(), s.port())
+        .V6(ip) => {
+            let o = ip.octets()
+            Addr.from_v6_bytes(o, 0u64, s.port())
+        }
+    }
+}
+
+/// "1.2.3.4" or "::1" with a port; `.None` for names.
+pub fn Addr.parse(ip: str, port: u16) -> Option<Addr> {
+    let host = if ip.starts_with("[") && ip.ends_with("]") { ip[1u64..(ip.len() - 1u64)].clone() } else { ip.clone() }
+    try { .Some(Addr.from_socket(std.sys.SocketAddr.parse_ip(host, port)?)) } catch { _ => .None }
+}
+
+pub fn Addr.ip_text(a: Addr) -> str {
+    if !a.v6 { return format_ipv4(a.lo.to_u32()) }
+    a.to_socket().ip().text()
+}
+
+pub fn Addr.text(a: Addr) -> str {
+    let ip = a.ip_text()
+    if a.v6 { "[$ip]:${a.port}" } else { "$ip:${a.port}" }
+}
+
+/// False for addresses a peer can't have: 0.0.0.0, multicast, broadcast, no port.
+pub fn Addr.usable(a: Addr) -> bool {
+    if a.port == 0u16 { return false }
+    if a.v6 { return (a.hi != 0u64 || a.lo != 0u64) && (a.hi >> 56u64) != 0xffu64 }
+    let top = a.lo >> 24u64
+    a.lo != 0u64 && top < 224u64
+}
+
+pub fn sat_sub(a: u64, b: u64) -> u64 { if a >= b { a - b } else { 0u64 } }
+
+/// `scheme://host[:port]/path?query`. A name, an IPv4 address or an IPv6 address in brackets.
+pub fn parse_url(raw: str) -> Option<ParsedUrl> {
+    let s = raw.trim()
+    let sep = s.find("://") ?? return .None
+    let scheme = ascii_lower(s[0u64..sep])
+    let b: [u8] = s
+    let end = sep + 3u64
+    while end < b.len() && b[end] != '/' && b[end] != '?' && b[end] != '#' { end += 1u64 }
+    let authority = s[(sep + 3u64)..end].clone()
+    if authority.is_empty() || authority.contains("@") || authority.contains(" ") { return .None }
+    let path = if end < b.len() && b[end] == '/' { s[end..b.len()].clone() } else { "/${s[end..b.len()]}" }
+    let host = authority.clone()
+    let port: u16 = if scheme == "https" { 443u16 } else if scheme == "http" { 80u16 } else { 0u16 }
+    let colon = authority.rfind(":") ?? authority.len()
+    let bracket = authority.rfind("]") ?? 0u64
+    if colon < authority.len() && colon >= bracket {
+        host = authority[0u64..colon].clone()
+        let p = std.num.parse_u64(authority[(colon + 1u64)..authority.len()]) ?? return .None
+        if p == 0u64 || p > 65535u64 { return .None }
+        port = p.to_u16()
+    }
+    if host.is_empty() { return .None }
+    .Some(ParsedUrl { scheme, host, port, path_and_query: path })
+}
+
+/// A tracker address HTorrent can announce to: http, https or udp with a host.
+pub fn is_tracker_url(url: str) -> bool {
+    if url.len() > 4096u64 { return false }
+    match parse_url(url) {
+        .Some(u) => u.scheme == "http" || u.scheme == "https" || (u.scheme == "udp" && u.port != 0u16)
+        .None => false
+    }
+}
+
+/// `v` with exactly two decimals.
+pub fn two_decimals(v: f64) -> str {
+    let scaled = (std.num.max(v, 0.0) * 100.0 + 0.5).to_u64()
+    let frac = scaled % 100u64
+    let pad = if frac < 10u64 { "0" } else { "" }
+    "${scaled / 100u64}.$pad$frac"
+}
+
+pub fn format_bytes(n: u64) -> str {
+    let units = ["B", "KB", "MB", "GB", "TB"]
+    let v = n.to_f64()
+    let u: u64 = 0u64
+    while v >= 1024.0 && u < 4u64 {
+        v /= 1024.0
+        u += 1u64
+    }
+    "${two_decimals(v)} ${units[u]}"
+}
+
+pub fn format_duration(seconds: u64) -> str {
+    let m = seconds / 60u64
+    if m < 60u64 { "$m min" }
+    else if m < 1440u64 { "${m / 60u64} h ${m % 60u64} min" }
+    else { "${m / 1440u64} d ${m % 1440u64 / 60u64} h" }
+}
+
+pub fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// The text's lines, without line ends.
+pub fn lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split("\n") { out.push(part.trim_end()) }
+    out
+}
+
+/// Words separated by spaces, tabs or line ends.
+pub fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let flat = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    for part in flat.split(" ") { if !part.is_empty() { out.push(part.clone()) } }
+    out
+}
+
+/// Writes a file so that a crash leaves either the old one or the new one.
+pub fn save_file(path: str, data: Vec<u8>) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write("$path.tmp", data)?
+        std.sys.Fs.rename("$path.tmp", path)?
+        true
+    } catch { _ => false }
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.num.max(std.sys.Clock.wall().ns, 0i64).to_u64() / 1_000_000u64
+}
+
+/// 20 hash bytes at `at`.
+pub fn hash_at(b: [u8], at: u64) -> [u8; 20] {
+    let out: [u8; 20] = [0u8; 20]
+    for i in 0u64..20u64 { out[i] = b[at + i] }
+    out
+}
+
+/// Where `part` starts in `text`.
+pub fn find(text: str, part: str) -> Option<u64> { try { .Some(text.find(part)?) } catch { _ => .None } }
+
+/// Removes one entry; the order of the others stays.
+pub fn drop_at<T>(mut v: Vec<T>, at: u64) { try { let _ = v.remove(at)? } catch { _ => () } }
+
+/// Makes a list of bytes `len` long, filling new places with zeros.
+pub fn stretch(mut v: Vec<u8>, len: u64) {
+    v.truncate(len)
+    while v.len() < len { v.push(0u8) }
+}
+
+pub const VERSION: str = "2.0.0"

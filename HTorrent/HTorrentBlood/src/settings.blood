@@ -1,0 +1,438 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0.
+/// The user's settings and Torznab indexers, in the Java properties files HTorrent always used, so both the old Java
+/// app and this one can read them.
+namespace ht.settings
+
+// ---- Java properties ----
+
+/// The entries of a Java properties file, in file order.
+pub struct Props {
+    keys: Vec<str>
+    values: Vec<str>
+}
+
+pub fn Props.new() -> Props { Props { keys: [], values: [] } }
+
+pub fn Props.set(mut p: Props, key: str, value: str) {
+    for i in 0u64..p.keys.len() {
+        if p.keys[i] == key {
+            p.values[i] = value.clone()
+            return
+        }
+    }
+    p.keys.push(key.clone())
+    p.values.push(value.clone())
+}
+
+pub fn Props.get(p: Props, key: str) -> Option<str> {
+    for i in 0u64..p.keys.len() { if p.keys[i] == key { return .Some(p.values[i].clone()) } }
+    .None
+}
+
+pub fn Props.num(p: Props, key: str, lo: u64, hi: u64) -> Option<u64> {
+    let text = p.get(key) ?? return .None
+    let v = std.num.parse_u64(text) ?? return .None
+    if v < lo || v > hi { .None } else { .Some(v) }
+}
+
+/// `start` followed by "key=value&key=value", with the values encoded.
+pub fn Props.query(p: Props, start: str) -> str {
+    let out = start.clone()
+    for i in 0u64..p.keys.len() { out = "$out${if i == 0u64 { "" } else { "&" }}${p.keys[i]}=${ht.search.encode(p.values[i])}" }
+    out
+}
+
+/// A web address, or nothing.
+fn Props.web(p: Props, key: str) -> str {
+    let v = (p.get(key) ?? "").trim().clone()
+    if is_web(v) { v } else { "" }
+}
+
+pub fn Props.flag(p: Props, key: str, fallback: bool) -> bool {
+    let text = p.get(key) ?? return fallback
+    if text == "true" { true } else if text == "false" { false } else { fallback }
+}
+
+/// One character as UTF-8.
+pub fn push_code(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80u32 { out.push_byte(c.to_u8()) }
+    else if c < 0x800u32 {
+        out.push_byte((0xc0u32 | (c >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (c & 63u32)).to_u8())
+    } else if c < 0x10000u32 {
+        out.push_byte((0xe0u32 | (c >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((c >> 6u32) & 63u32)).to_u8())
+        out.push_byte((0x80u32 | (c & 63u32)).to_u8())
+    } else if c < 0x110000u32 {
+        out.push_byte((0xf0u32 | (c >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((c >> 12u32) & 63u32)).to_u8())
+        out.push_byte((0x80u32 | ((c >> 6u32) & 63u32)).to_u8())
+        out.push_byte((0x80u32 | (c & 63u32)).to_u8())
+    }
+}
+
+/// The characters of UTF-8 text.
+pub fn codes(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let b: [u8] = text
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i].to_u32()
+        let more = if c >= 0xf0u32 { 3u64 } else if c >= 0xe0u32 { 2u64 } else if c >= 0xc0u32 { 1u64 } else { 0u64 }
+        let v = if more == 3u64 { c & 7u32 } else if more == 2u64 { c & 15u32 } else if more == 1u64 { c & 31u32 } else { c }
+        for k in 1u64..(more + 1u64) { if i + k < b.len() { v = (v << 6u32) | (b[i + k].to_u32() & 63u32) } }
+        out.push(v)
+        i += more + 1u64
+    }
+    out
+}
+
+fn hex4(b: [u8], at: u64) -> Option<u32> {
+    if at + 4u64 > b.len() { return .None }
+    let v = 0u32
+    for i in 0u64..4u64 {
+        let d = ht.util.hex_val(b[at + i])
+        if d < 0i32 { return .None }
+        v = (v << 4u32) | d.to_u32()
+    }
+    .Some(v)
+}
+
+/// Undoes the backslash escapes of a key or value (Latin-1 bytes, as Java writes them).
+fn unescape(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i = 0u64
+    while i < b.len() {
+        let c = b[i]
+        i += 1u64
+        if c != '\\' {
+            push_code(mut out, c.to_u32())
+            continue
+        }
+        if i >= b.len() { break }
+        let e = b[i]
+        i += 1u64
+        if e == 'u' {
+            let v = hex4(b, i) ?? 0xfffdu32
+            i = std.num.min(i + 4u64, b.len())
+            // A pair of escapes for one character outside the first 65536.
+            if v >= 0xd800u32 && v < 0xdc00u32 && i + 6u64 <= b.len() && b[i] == '\\' && b[i + 1u64] == 'u' {
+                let low = hex4(b, i + 2u64) ?? 0u32
+                if low >= 0xdc00u32 && low < 0xe000u32 {
+                    v = 0x10000u32 + ((v - 0xd800u32) << 10u32) + (low - 0xdc00u32)
+                    i += 6u64
+                }
+            }
+            push_code(mut out, if v >= 0xd800u32 && v < 0xe000u32 { 0xfffdu32 } else { v })
+        } else { out.push_byte(if e == 'n' { 10u8 } else if e == 't' { 9u8 } else if e == 'r' { 13u8 } else if e == 'f' { 12u8 } else { e }) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn blank(c: u8) -> bool { c == 32u8 || c == 9u8 || c == 12u8 }
+
+pub fn Props.parse(data: [u8]) -> Props {
+    let p = Props.new()
+    let i = 0u64
+    while i < data.len() {
+        // One logical line: a backslash at a line's end joins the next one.
+        let line: Vec<u8> = []
+        let lead = true
+        while i < data.len() {
+            let c = data[i]
+            i += 1u64
+            if lead && blank(c) { continue }
+            if c == 10u8 || c == 13u8 {
+                let slashes = 0u64
+                while slashes < line.len() && line[line.len() - 1u64 - slashes] == '\\' { slashes += 1u64 }
+                let comment = line.len() > 0u64 && (line[0] == '#' || line[0] == '!')
+                if slashes % 2u64 == 1u64 && !comment {
+                    line.truncate(line.len() - 1u64)
+                    if c == 13u8 && i < data.len() && data[i] == 10u8 { i += 1u64 }
+                    lead = true
+                    continue
+                }
+                break
+            }
+            lead = false
+            line.push(c)
+        }
+        if line.is_empty() || line[0] == '#' || line[0] == '!' { continue }
+        let end = 0u64
+        while end < line.len() && !blank(line[end]) && line[end] != '=' && line[end] != ':' { end += if line[end] == '\\' { 2u64 } else { 1u64 } }
+        end = std.num.min(end, line.len())
+        let at = end
+        while at < line.len() && blank(line[at]) { at += 1u64 }
+        if at < line.len() && (line[at] == '=' || line[at] == ':') {
+            at += 1u64
+            while at < line.len() && blank(line[at]) { at += 1u64 }
+        }
+        p.set(unescape(line[0u64..end]), unescape(line[at..line.len()]))
+    }
+    p
+}
+
+fn push_unit(mut out: std.bytes.Bytes, u: u32) {
+    out.push_str("\\u")
+    for k in 0u64..4u64 {
+        let d = ((u >> (12u64 - 4u64 * k).to_u32()) & 15u32).to_u8()
+        out.push_byte(if d < 10u8 { '0' + d } else { 'A' + (d - 10u8) })
+    }
+}
+
+fn escape(mut out: std.bytes.Bytes, text: str, key: bool) {
+    let first = true
+    for c in codes(text) {
+        if c == 32u32 {
+            if first || key { out.push_byte('\\') }
+            out.push_byte(' ')
+        } else if c == 9u32 { out.push_str("\\t") }
+        else if c == 10u32 { out.push_str("\\n") }
+        else if c == 13u32 { out.push_str("\\r") }
+        else if c == 12u32 { out.push_str("\\f") }
+        else if c == 92u32 || c == 61u32 || c == 58u32 || c == 35u32 || c == 33u32 {
+            out.push_byte('\\')
+            out.push_byte(c.to_u8())
+        } else if c > 0xffffu32 {
+            push_unit(mut out, 0xd800u32 + ((c - 0x10000u32) >> 10u32))
+            push_unit(mut out, 0xdc00u32 + ((c - 0x10000u32) & 0x3ffu32))
+        } else if c < 32u32 || c > 126u32 { push_unit(mut out, c) }
+        else { out.push_byte(c.to_u8()) }
+        first = false
+    }
+}
+
+/// The file's text, with a comment line first.
+pub fn Props.store(p: Props, comment: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("#$comment\r\n")
+    for i in 0u64..p.keys.len() {
+        escape(mut out, p.keys[i], true)
+        out.push_byte('=')
+        escape(mut out, p.values[i], false)
+        out.push_str("\r\n")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn read_props(file: str) -> Props needs { std.sys.Fs } {
+    let data: Vec<u8> = std.sys.Fs.read(file) ?? []
+    Props.parse(data)
+}
+
+// ---- Settings ----
+
+@derive(Eq)
+pub struct Settings {
+    pub folder: str = ""
+    pub down_kib: u64 = 0u64
+    pub up_kib: u64 = 0u64
+    pub start_new: bool = true
+    pub resume: bool = true
+    /// The incoming peer port: picked at random once, then kept so router forwarding keeps working. 0: random each launch.
+    pub port: u64 = 0u64
+    /// Stop seeding a finished torrent at this upload ratio; 0 keeps seeding.
+    pub ratio: f64 = 0.0
+    /// Stop seeding after this many minutes; 0 keeps seeding.
+    pub minutes: u64 = 0u64
+    /// Public torrents also announce to well-known public trackers (never private ones).
+    pub public_trackers: bool = true
+    /// A plain-text tracker list fetched once a day; blank for none.
+    pub tracker_list: str = ""
+    /// An IP blocklist fetched once a week; blank for none.
+    pub ip_filter: str = ""
+    /// New .torrent files saved in this folder are added by themselves; blank for off.
+    pub watch: str = ""
+}
+
+pub fn is_web(url: str) -> bool {
+    let low = ht.util.ascii_lower(url)
+    low.starts_with("https://") || low.starts_with("http://")
+}
+
+/// A full Windows folder path ("C:\..." or "\\server\share") without the characters Windows forbids; `.None` otherwise.
+pub fn clean_folder(raw: str) -> Option<str> {
+    let text = raw.trim().replace("/", "\\")
+    let b: [u8] = text
+    let drive = b.len() >= 3u64 && b[1] == ':' && b[2] == '\\' && ((b[0] >= 'A' && b[0] <= 'Z') || (b[0] >= 'a' && b[0] <= 'z'))
+    let share = b.len() > 4u64 && b[0] == '\\' && b[1] == '\\' && b[2] != '\\' && b[2] != '?' && b[2] != '.'
+    if !drive && !share { return .None }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c < 32u8 || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*' || (c == ':' && i != 1u64) { return .None }
+    }
+    // Resolve "." and "..", and drop empty parts.
+    let parts: Vec<str> = []
+    let rest = text[(if drive { 3u64 } else { 2u64 })..text.len()].clone()
+    for part in rest.split("\\") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if parts.len() > 0u64 { parts.truncate(parts.len() - 1u64) }
+            continue
+        }
+        parts.push(part.clone())
+    }
+    let out = if drive { text[0u64..3u64].clone() } else { "\\\\" }
+    for i in 0u64..parts.len() { out = if i == 0u64 { "$out${parts[i]}" } else { "$out\\${parts[i]}" } }
+    .Some(out)
+}
+
+/// A number the way Java writes a double, such as "0.0" or "1.5".
+pub fn java_double(v: f64) -> str {
+    let text = "$v"
+    if text.contains(".") || text.contains("e") { text } else { "$text.0" }
+}
+
+/// The settings in `file`; `random` picks the port when the file has none.
+pub fn load(file: str, default_folder: str, random: u64) -> Settings needs { std.sys.Fs } {
+    let p = read_props(file)
+    let ratio = std.num.parse_f64(p.get("seedRatio") ?? "0") ?? 0.0
+    Settings {
+        folder: clean_folder(p.get("downloadPath") ?? "") ?? default_folder.clone()
+        down_kib: p.num("downloadLimitKiB", 0u64, 1000000000u64) ?? 0u64
+        up_kib: p.num("uploadLimitKiB", 0u64, 1000000000u64) ?? 0u64
+        start_new: p.flag("startNewTorrents", true)
+        resume: p.flag("resumeOnLaunch", true)
+        port: if p.num("listenPort", 0u64, 0u64).is_some() { 0u64 } else { p.num("listenPort", 1024u64, 65535u64) ?? 20000u64 + random % 40000u64 }
+        ratio: if ratio >= 0.0 && ratio <= 1000.0 { ratio } else { 0.0 }
+        minutes: p.num("seedMinutes", 0u64, 525600u64) ?? 0u64
+        public_trackers: p.flag("publicTrackers", true)
+        tracker_list: p.web("trackerListUrl")
+        ip_filter: p.web("ipFilterUrl")
+        watch: clean_folder(p.get("watchFolder") ?? "") ?? ""
+    }
+}
+
+pub fn save(file: str, s: Settings) -> bool needs { std.sys.Fs } {
+    let p = Props.new()
+    p.set("downloadPath", s.folder)
+    p.set("downloadLimitKiB", "${s.down_kib}")
+    p.set("uploadLimitKiB", "${s.up_kib}")
+    p.set("startNewTorrents", "${s.start_new}")
+    p.set("resumeOnLaunch", "${s.resume}")
+    p.set("listenPort", "${s.port}")
+    p.set("seedRatio", java_double(s.ratio))
+    p.set("seedMinutes", "${s.minutes}")
+    p.set("publicTrackers", "${s.public_trackers}")
+    p.set("trackerListUrl", s.tracker_list)
+    p.set("ipFilterUrl", s.ip_filter)
+    p.set("watchFolder", s.watch)
+    ht.util.save_file(file, p.store("HTorrent settings"))
+}
+
+// ---- The Settings window's form ----
+
+/// What the user typed, before it is checked.
+pub struct Form {
+    pub folder: str = ""
+    pub down: str = ""
+    pub up: str = ""
+    pub start_new: bool = true
+    pub resume: bool = true
+    pub port: str = ""
+    pub ratio: str = ""
+    pub minutes: str = ""
+    pub public_trackers: bool = true
+    pub tracker_list: str = ""
+    pub ip_filter: str = ""
+    pub watch: str = ""
+}
+
+/// "1.50" as "1.5", "2.00" as "2".
+pub fn ratio_text(v: f64) -> str {
+    let t = ht.util.two_decimals(v)
+    while t.ends_with("0") { t = t[0u64..(t.len() - 1u64)].clone() }
+    if t.ends_with(".") { t[0u64..(t.len() - 1u64)].clone() } else { t }
+}
+
+pub fn Form.of(s: Settings) -> Form {
+    Form {
+        folder: s.folder.clone(), down: "${s.down_kib}", up: "${s.up_kib}", start_new: s.start_new, resume: s.resume,
+        port: "${s.port}", ratio: ratio_text(s.ratio), minutes: "${s.minutes}", public_trackers: s.public_trackers,
+        tracker_list: s.tracker_list.clone(), ip_filter: s.ip_filter.clone(), watch: s.watch.clone(),
+    }
+}
+
+fn whole(text: str, max: u64) -> Option<u64> {
+    let v = std.num.parse_u64(text.trim()) ?? return .None
+    if v > max { .None } else { .Some(v) }
+}
+
+/// The checked settings, or what to tell the user.
+pub fn Form.check(f: Form) -> (Settings, str) {
+    let s = Settings {}
+    let limits = "Enter a download folder and nonnegative whole-number limits."
+    if f.folder.trim().is_empty() { return (s, limits) }
+    s.down_kib = whole(f.down, 1000000000u64) ?? return (s, limits)
+    s.up_kib = whole(f.up, 1000000000u64) ?? return (s, limits)
+    s.folder = clean_folder(f.folder) ?? return (s, "Enter a valid download folder.")
+    s.port = whole(f.port, 65535u64) ?? return (s, "Enter a port from 1024 to 65535, or 0.")
+    if s.port != 0u64 && s.port < 1024u64 { return (s, "Enter a port from 1024 to 65535, or 0.") }
+    s.ratio = std.num.parse_f64(f.ratio.trim().replace(",", ".")) ?? return (s, "Enter a seeding ratio such as 1.5, or 0.")
+    if !(s.ratio >= 0.0 && s.ratio <= 1000.0) { return (s, "Enter a seeding ratio such as 1.5, or 0.") }
+    s.minutes = whole(f.minutes, 525600u64) ?? return (s, "Enter seeding minutes as a whole number, or 0.")
+    s.tracker_list = f.tracker_list.trim().clone()
+    if !s.tracker_list.is_empty() && !is_web(s.tracker_list) { return (s, "The tracker list address must start with https:// or http://.") }
+    s.ip_filter = f.ip_filter.trim().clone()
+    if !s.ip_filter.is_empty() && !is_web(s.ip_filter) { return (s, "The blocklist address must start with https:// or http://.") }
+    if !f.watch.trim().is_empty() { s.watch = clean_folder(f.watch) ?? return (s, "Enter a valid watch folder.") }
+    s.start_new = f.start_new
+    s.resume = f.resume
+    s.public_trackers = f.public_trackers
+    (s, "")
+}
+
+// ---- Torznab indexers ----
+
+/// An indexer the user added: the Torznab address Jackett or Prowlarr gives for it, and its API key.
+@derive(Eq)
+pub struct Indexer {
+    pub id: str
+    pub name: str
+    pub url: str
+    pub key: str
+}
+
+/// The address's host name, for an indexer without a name.
+pub fn host_of(url: str) -> str {
+    match ht.util.parse_url(url) {
+        .Some(u) => u.host.clone()
+        .None => "Torznab"
+    }
+}
+
+/// 32 random hex digits in a UUID's shape.
+pub fn uuid() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(16u64)? } catch { _ => Vec.filled<u8>(16u64, 7u8) }
+    raw[6] = (raw[6] & 15u8) | 64u8
+    raw[8] = (raw[8] & 63u8) | 128u8
+    let h = std.enc.hex_str(raw)
+    "${h[0u64..8u64]}-${h[8u64..12u64]}-${h[12u64..16u64]}-${h[16u64..20u64]}-${h[20u64..32u64]}"
+}
+
+pub fn load_indexers(file: str) -> Vec<Indexer> needs { std.sys.Fs, std.sys.Random } {
+    let p = read_props(file)
+    let out: Vec<Indexer> = []
+    for i in 0u64..std.num.min(p.num("count", 0u64, 0xffffffffu64) ?? 0u64, 100u64) {
+        let url = (p.get("$i.url") ?? "").trim().clone()
+        if !is_web(url) { continue }
+        let name = p.get("$i.name") ?? ""
+        out.push(Indexer {
+            id: p.get("$i.id") ?? uuid(), name: if name.trim().is_empty() { host_of(url) } else { name },
+            url, key: p.get("$i.key") ?? "",
+        })
+    }
+    out
+}
+
+pub fn save_indexers(file: str, list: Vec<Indexer>) -> bool needs { std.sys.Fs } {
+    let p = Props.new()
+    p.set("count", "${list.len()}")
+    for i in 0u64..list.len() {
+        p.set("$i.id", list[i].id)
+        p.set("$i.name", list[i].name)
+        p.set("$i.url", list[i].url)
+        p.set("$i.key", list[i].key)
+    }
+    ht.util.save_file(file, p.store("HTorrent Torznab indexers"))
+}

@@ -1,0 +1,115 @@
+// The formats and parser are adapted from Dlora (https://github.com/Amitk2108/dlora).
+// Copyright (C) 2026 Amit Kumar and the Dlora contributors. Modified for HTorrent by Skonester on 2026-12-28 (GPL-3.0).
+/// IP blocklists: "name:1.2.3.4-1.2.3.255" (P2P), "1.2.3.4 - 1.2.3.255 , 000 , name" (eMule .dat) and "1.2.3.0/24".
+namespace ht.blocklist
+
+const MAX_RANGES: u64 = 1000000u64
+const MAX_TEXT: u64 = 268435456u64
+
+/// IPv4 ranges that peers may not come from, merged and sorted.
+pub struct Blocklist {
+    starts: Vec<u32>
+    ends: Vec<u32>
+}
+
+pub fn Blocklist.empty() -> Blocklist { Blocklist { starts: [], ends: [] } }
+
+pub fn Blocklist.len(b: Blocklist) -> u64 { b.starts.len() }
+
+pub fn Blocklist.blocks(b: Blocklist, a: ht.util.Addr) -> bool {
+    if a.v6 || b.starts.is_empty() { return false }
+    let v = a.lo.to_u32()
+    let lo = 0u64
+    let hi = b.starts.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if b.starts[mid] <= v { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo > 0u64 && b.ends[lo - 1u64] >= v
+}
+
+/// One line as a range; `.None` for comments, allowed ranges and lines that don't parse.
+pub fn parse_line(raw: str) -> Option<(u32, u32)> {
+    let line = raw.trim()
+    if line.is_empty() || line.starts_with("#") || line.starts_with("//") { return .None }
+    let comma = line.find(",") ?? line.len()
+    let body = line[0u64..comma].clone()
+    if comma < line.len() {
+        // eMule .dat: a level above 127 means "allowed".
+        let rest = line[(comma + 1u64)..line.len()].clone()
+        let end = rest.find(",") ?? rest.len()
+        if (std.num.parse_u64(rest[0u64..end].trim()) ?? 0u64) > 127u64 { return .None }
+    }
+    if ht.util.find(body, ":").is_some() { body = body[((body.rfind(":") ?? 0u64) + 1u64)..body.len()].clone() }
+    if ht.util.find(body, "-") is .Some(dash) {
+        let a = ht.util.parse_ipv4(body[0u64..dash].trim()) ?? return .None
+        let b = ht.util.parse_ipv4(body[(dash + 1u64)..body.len()].trim()) ?? return .None
+        return .Some((std.num.min(a, b), std.num.max(a, b)))
+    }
+    if ht.util.find(body, "/") is .Some(slash) {
+        let base = ht.util.parse_ipv4(body[0u64..slash].trim()) ?? return .None
+        let bits = std.num.parse_u64(body[(slash + 1u64)..body.len()].trim()) ?? return .None
+        if bits > 32u64 { return .None }
+        let mask = if bits == 0u64 { 0u32 } else { 0xffffffffu32 << (32u64 - bits).to_u32() }
+        return .Some((base & mask, (base & mask) | ~mask))
+    }
+    let one = ht.util.parse_ipv4(body.trim()) ?? return .None
+    .Some((one, one))
+}
+
+pub fn parse(text: str) -> Blocklist {
+    let ranges: Vec<u64> = []
+    for line in text.split("\n") {
+        if ranges.len() >= MAX_RANGES { break }
+        if parse_line(line) is .Some(r) {
+            let (a, b) = r
+            ranges.push((a.to_u64() << 32u64) | b.to_u64())
+        }
+    }
+    ranges.sort()
+    let out = Blocklist.empty()
+    for i in 0u64..ranges.len() {
+        let a = (ranges[i] >> 32u64).to_u32()
+        let b = (ranges[i] & 0xffffffffu64).to_u32()
+        let n = out.ends.len()
+        if n > 0u64 && a.to_u64() <= out.ends[n - 1u64].to_u64() + 1u64 { out.ends[n - 1u64] = std.num.max(out.ends[n - 1u64], b) }
+        else {
+            out.starts.push(a)
+            out.ends.push(b)
+        }
+    }
+    out
+}
+
+/// The list as HTorrent keeps it in `ipfilter.txt`.
+pub fn Blocklist.text(b: Blocklist) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.starts.len() * 28u64)
+    for i in 0u64..b.starts.len() {
+        out.push_str(ht.util.format_ipv4(b.starts[i]))
+        out.push_byte('-')
+        out.push_str(ht.util.format_ipv4(b.ends[i]))
+        out.push_byte('\n')
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The text of a downloaded list: plain, gzip or the first file of a zip. `.None` when it doesn't unpack.
+pub fn unpack(data: Vec<u8>) -> Option<str> {
+    if data.len() >= 2u64 && data[0u64] == 0x1fu8 && data[1u64] == 0x8bu8 {
+        let raw = std.compress.gzip.decompress(data, MAX_TEXT) ?? return .None
+        return .Some(std.text.from_utf8_lossy(raw))
+    }
+    if data.len() >= 2u64 && data[0u64] == 'P' && data[1u64] == 'K' { return unzip(data) }
+    .Some(std.text.from_utf8_lossy(data))
+}
+
+priv fn unzip(data: Vec<u8>) -> Option<str> {
+    let limits = zip.Options { max_entry_bytes: MAX_TEXT, max_inflated_bytes: MAX_TEXT * 4u64, max_inflate_bytes: MAX_TEXT }
+    let archive = zip.Archive.from_bytes_with(data, limits) ?? return .None
+    for i in 0u64..archive.entries().len() {
+        if archive.entries()[i].path.ends_with("/") { continue }
+        let raw = archive.bytes_at(i, limits) ?? return .None
+        return .Some(std.text.from_utf8_lossy(raw))
+    }
+    .None
+}

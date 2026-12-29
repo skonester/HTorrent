@@ -1,0 +1,205 @@
+// Adapted from bloodtorrent's bencode.blood (https://github.com/Illyism/bloodtorrent). Copyright (c) 2026 Ilias Ism, MIT License.
+// Modified for HTorrent by Skonester on 2026-12-28. Licensed under GPL-3.0; see BLOODTORRENT-NOTICE.md.
+/// BEP 3 Bencode parser and encoder.
+///
+/// Tracks exact byte spans `(start, end)` on every parsed node so the raw `info` dictionary
+/// bytes can be SHA-1 hashed directly from the input slice without re-encoding.
+namespace ht.bencode
+
+@derive(Copy, Show)
+pub struct BencodeError {
+    pub pos: u64
+    pub code: u32
+}
+
+pub enum Value {
+    Int { value: i64 }
+    Bytes { data: Vec<u8> }
+    List { items: Vec<Node> }
+    Dict { entries: Vec<Entry> }
+}
+
+pub struct Entry {
+    pub key: Vec<u8>
+    pub val: Node
+}
+
+pub struct Node {
+    pub start: u64
+    pub end: u64
+    pub value: Value
+}
+
+const MAX_DEPTH: u64 = 64u64
+
+pub fn parse_prefix(data: [u8], start: u64) -> (Node, u64) fails { BencodeError } {
+    parse_node(data, start, 0u64)?
+}
+
+pub fn parse(data: [u8]) -> Node fails { BencodeError } {
+    let (node, next) = parse_node(data, 0u64, 0u64)?
+    if next != data.len() {
+        fail BencodeError { pos: next, code: 1u32 }
+    }
+    node
+}
+
+priv fn parse_node(data: [u8], at: u64, depth: u64) -> (Node, u64) fails { BencodeError } {
+    if depth > MAX_DEPTH || at >= data.len() {
+        fail BencodeError { pos: at, code: 2u32 }
+    }
+    let tag = data[at]
+    if tag == 'i' {
+        let (v, next) = parse_int(data, at + 1u64)?
+        (Node { start: at, end: next, value: .Int(v) }, next)
+    } else if tag == 'l' {
+        let items: Vec<Node> = []
+        let pos = at + 1u64
+        while pos < data.len() && data[pos] != 'e' {
+            let (child, next) = parse_node(data, pos, depth + 1u64)?
+            items.push(move child)
+            pos = next
+        }
+        if pos >= data.len() {
+            fail BencodeError { pos, code: 3u32 }
+        }
+        let end = pos + 1u64
+        (Node { start: at, end, value: .List(move items) }, end)
+    } else if tag == 'd' {
+        let entries: Vec<Entry> = []
+        let pos = at + 1u64
+        while pos < data.len() && data[pos] != 'e' {
+            let (key, after_key) = parse_bytes(data, pos)?
+            let (val, next) = parse_node(data, after_key, depth + 1u64)?
+            entries.push(Entry { key: move key, val: move val })
+            pos = next
+        }
+        if pos >= data.len() {
+            fail BencodeError { pos, code: 4u32 }
+        }
+        let end = pos + 1u64
+        (Node { start: at, end, value: .Dict(move entries) }, end)
+    } else if tag >= '0' && tag <= '9' {
+        let (bytes, next) = parse_bytes(data, at)?
+        (Node { start: at, end: next, value: .Bytes(move bytes) }, next)
+    } else {
+        fail BencodeError { pos: at, code: 5u32 }
+    }
+}
+
+priv fn parse_int(data: [u8], start: u64) -> (i64, u64) fails { BencodeError } {
+    let n = data.len()
+    if start >= n {
+        fail BencodeError { pos: start, code: 10u32 }
+    }
+    let pos = start
+    let neg = false
+    if data[pos] == '-' {
+        neg = true
+        pos += 1u64
+    }
+    let digits_start = pos
+    let acc: u64 = 0u64
+    while pos < n && data[pos] != 'e' {
+        let b = data[pos]
+        if b < '0' || b > '9' {
+            fail BencodeError { pos, code: 11u32 }
+        }
+        if acc > 922337203685477580u64 {
+            fail BencodeError { pos, code: 12u32 }
+        }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        // One digit more than i64 holds must be an error, not a trap.
+        if acc > 9223372036854775807u64 {
+            fail BencodeError { pos, code: 12u32 }
+        }
+        pos += 1u64
+    }
+    if pos == digits_start || pos >= n {
+        fail BencodeError { pos, code: 13u32 }
+    }
+    let val = if neg { -(acc.to_i64()) } else { acc.to_i64() }
+    (val, pos + 1u64)
+}
+
+priv fn parse_bytes(data: [u8], start: u64) -> (Vec<u8>, u64) fails { BencodeError } {
+    let n = data.len()
+    let pos = start
+    let len: u64 = 0u64
+    while pos < n && data[pos] != ':' {
+        let b = data[pos]
+        if b < '0' || b > '9' {
+            fail BencodeError { pos, code: 20u32 }
+        }
+        if len > 1073741824u64 {
+            fail BencodeError { pos, code: 21u32 }
+        }
+        len = len * 10u64 + (b - '0').to_u64()
+        pos += 1u64
+    }
+    if pos == start || pos >= n {
+        fail BencodeError { pos, code: 22u32 }
+    }
+    let body_start = pos + 1u64
+    if body_start + len > n {
+        fail BencodeError { pos: body_start, code: 23u32 }
+    }
+    let out = data[body_start..(body_start + len)].to_vec()
+    (move out, body_start + len)
+}
+
+/// Lookup a dictionary key on a `Node`, returning a borrowed view.
+pub fn Node.dict_get(n: Node, key: str) -> Option<view Node> from { n } {
+    let kb: [u8] = key
+    match n.value {
+        .Dict(entries) => {
+            for i in 0u64..entries.len() {
+                let k: [u8] = entries[i].key
+                if k == kb {
+                    return .Some(entries[i].val)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn Node.as_int(n: Node) -> Option<i64> {
+    match n.value {
+        .Int(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+pub fn Node.as_bytes(n: Node) -> Option<[u8]> from { n } {
+    match n.value {
+        .Bytes(bs) => .Some(bs),
+        _ => .None,
+    }
+}
+
+pub fn Node.as_str(n: Node) -> Option<str> {
+    match n.value {
+        .Bytes(bs) => .Some(std.text.from_utf8_lossy(bs)),
+        _ => .None,
+    }
+}
+
+/// Encode helpers for building BEP 10 extended handshakes, BEP 9 ut_metadata messages, and DHT queries.
+pub fn push_int(mut out: std.bytes.Bytes, v: i64) {
+    out.push_byte('i')
+    out.push_i64(v)
+    out.push_byte('e')
+}
+
+pub fn push_bytes(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_u64(data.len())
+    out.push_byte(':')
+    out.push_bytes(data)
+}
+
+pub fn push_str(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    push_bytes(mut out, raw)
+}

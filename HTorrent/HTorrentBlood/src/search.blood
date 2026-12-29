@@ -1,0 +1,542 @@
+// Blood adaptation of TorrentSearch-Kotlin's search API and providers (PirateBay, YTS, EZTV, Nyaa, 1337x).
+// Copyright (c) 2020 Andrew Carlson. Licensed under MIT; see TORRENTSEARCH-NOTICE.md.
+// merge(), the Internet Archive and Torznab are adapted from Dlora (https://github.com/Amitk2108/dlora).
+// Copyright (C) 2026 Amit Kumar and the Dlora contributors.
+// Modified for HTorrent by Skonester on 2026-12-28. Licensed under GPL-3.0; see android/DLORA-NOTICE.md.
+/// Torrent search: what each source is asked and how its answer is read. Fetching happens in `ht.app`.
+namespace ht.search
+
+pub const USER_AGENT: str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:98.0) Gecko/20100101 Firefox/98.0"
+
+@derive(Copy, Eq)
+pub enum Category { All, Audio, Video, Other, Movies, Xxx, Games, Tv, Music, Apps, Books, Anime }
+
+pub fn categories() -> Vec<Category> { [.All, .Audio, .Video, .Other, .Movies, .Xxx, .Games, .Tv, .Music, .Apps, .Books, .Anime] }
+
+pub fn Category.label(c: Category) -> str {
+    match c {
+        .All => "All", .Audio => "Audio", .Video => "Video", .Other => "Other", .Movies => "Movies", .Xxx => "XXX",
+        .Games => "Games", .Tv => "TV", .Music => "Music", .Apps => "Apps", .Books => "Books", .Anime => "Anime",
+    }
+}
+
+/// Text to search for, or an IMDb id.
+pub struct Query {
+    pub text: str
+    pub imdb: str = ""
+    pub category: Category = .All
+}
+
+pub struct Hit {
+    /// The source, or several joined with ", ".
+    pub source: str
+    pub title: str
+    pub magnet: str = ""
+    /// A .torrent address, for sources that give one instead of a magnet link.
+    pub torrent: str = ""
+    /// Bytes, seeds and peers; -1 when the source doesn't say.
+    pub size: i64 = -1i64
+    pub seeds: i64 = -1i64
+    pub peers: i64 = -1i64
+    pub info: str = ""
+    pub hash: str = ""
+}
+
+/// What to add: the magnet link, or else the .torrent address ("" when only an info page is known).
+pub fn Hit.link(h: Hit) -> str { if h.magnet.is_empty() { h.torrent.clone() } else { h.magnet.clone() } }
+
+@derive(Copy, Eq)
+pub enum Kind { PirateBay, Yts, Eztv, Nyaa, X1337, Archive, Torznab }
+
+pub struct Source {
+    pub kind: Kind
+    pub name: str
+    /// Short hint shown next to the source's tick box.
+    pub note: str
+    pub on: bool
+    pub url: str = ""
+    pub key: str = ""
+}
+
+/// PirateBay, YTS, EZTV, Nyaa and 1337x, then the Internet Archive, then the user's Torznab indexers.
+pub fn sources(indexers: Vec<ht.settings.Indexer>) -> Vec<Source> {
+    let out: Vec<Source> = [
+        Source { kind: .PirateBay, name: "PirateBay", note: "", on: true },
+        Source { kind: .Yts, name: "YTS", note: "movies", on: true },
+        Source { kind: .Eztv, name: "EZTV", note: "TV, IMDb id only", on: true },
+        Source { kind: .Nyaa, name: "Nyaa", note: "anime", on: false },
+        // 1337x usually answers programs with a Cloudflare challenge, so it starts unticked.
+        Source { kind: .X1337, name: "1337x", note: "often blocked", on: false },
+        Source { kind: .Archive, name: "Internet Archive", note: "free films, books, music", on: true },
+    ]
+    for x in indexers { out.push(Source { kind: .Torznab, name: x.name.clone(), note: "Torznab", on: true, url: x.url.clone(), key: x.key.clone() }) }
+    out
+}
+
+/// The source's own name for a category; `.None` when it doesn't have it.
+fn Kind.category(k: Kind, c: Category) -> Option<str> {
+    match k {
+        .PirateBay => match c {
+            .All => .Some(""), .Audio => .Some("100"), .Music => .Some("101"), .Video => .Some("200"), .Movies => .Some("201"),
+            .Tv => .Some("205"), .Apps => .Some("300"), .Games => .Some("400"), .Xxx => .Some("500"), .Other => .Some("600"), _ => .None,
+        }
+        .Yts => if c == .Movies || c == .All { .Some("") } else { .None }
+        .Eztv => if c == .Tv || c == .All { .Some("") } else { .None }
+        .Nyaa => match c {
+            .All => .Some("0_0"), .Audio => .Some("2_0"), .Movies => .Some("1_0"), .Tv => .Some("1_0"), .Anime => .Some("1_0"),
+            .Games => .Some("6_2"), .Music => .Some("2_0"), .Apps => .Some("6_1"), .Books => .Some("3_0"), _ => .None,
+        }
+        .X1337 => match c {
+            .All => .Some(""), .Tv => .Some("TV"), .Movies => .Some("Movies"), .Games => .Some("Games"), .Music => .Some("Music"),
+            .Apps => .Some("Apps"), .Xxx => .Some("XXX"), _ => .None,
+        }
+        .Archive => match c {
+            .All => .Some("movies OR audio OR texts OR software OR image OR data"),
+            .Movies => .Some("movies"), .Video => .Some("movies"), .Tv => .Some("movies"), .Audio => .Some("audio"), .Music => .Some("audio"),
+            .Books => .Some("texts"), .Apps => .Some("software"), .Games => .Some("software"), .Other => .Some("image OR data"), _ => .None,
+        }
+        // The standard Torznab categories (Newznab numbering).
+        .Torznab => match c {
+            .All => .Some(""), .Movies => .Some("2000"), .Video => .Some("2000,5000"), .Tv => .Some("5000"), .Anime => .Some("5070"),
+            .Audio => .Some("3000"), .Music => .Some("3000"), .Apps => .Some("4000"), .Games => .Some("1000,4050"),
+            .Books => .Some("7000"), .Xxx => .Some("6000"), .Other => .Some("8000"),
+        }
+    }
+}
+
+/// apibay rejects most punctuation.
+fn bay_text(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let b: [u8] = text
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let keep = c >= 128u8 || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-'
+        out.push_byte(if keep { c } else { 32u8 })
+    }
+    let words = ht.util.words(std.bytes.Bytes.into_str_lossy(move out))
+    let text = ""
+    for w in words { text = if text.is_empty() { w.clone() } else { "$text $w" } }
+    text
+}
+
+/// Whether the source can answer this query in its category.
+pub fn Source.supports(s: Source, q: Query) -> bool {
+    if s.kind.category(q.category).is_none() { return false }
+    let has_text = !q.text.trim().is_empty()
+    match s.kind {
+        .PirateBay => !bay_text(q.text).is_empty()
+        .Yts => has_text || !q.imdb.is_empty()
+        .Eztv => !q.imdb.is_empty()
+        .Torznab => has_text || !q.imdb.is_empty()
+        _ => has_text
+    }
+}
+
+/// A query value, encoded as Java's URLEncoder does.
+pub fn encode(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() * 2u64)
+    let b: [u8] = text
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '*' { out.push_byte(c) }
+        else if c == 32u8 { out.push_byte('+') }
+        else {
+            let digits = "0123456789ABCDEF"
+            let d: [u8] = digits
+            out.push_byte('%')
+            out.push_byte(d[(c >> 4u8).to_u64()])
+            out.push_byte(d[(c & 15u8).to_u64()])
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The addresses to ask, the next one when the one before fails; empty when the source's address is no web address.
+pub fn Source.urls(s: Source, q: Query) -> Vec<str> {
+    let cat = s.kind.category(q.category) ?? ""
+    match s.kind {
+        .PirateBay => ["https://apibay.org/q.php?q=${encode(bay_text(q.text))}${if cat.is_empty() { "" } else { "&cat=$cat" }}"]
+        .Yts => {
+            let path = if q.imdb.is_empty() { "list_movies.json?sort_by=date_added&query_term=${encode(q.text)}&page=1" } else { "movie_details.json?imdb_id=${encode(q.imdb)}" }
+            ["https://movies-api.accel.li/api/v2/$path", "https://yts.lt/api/v2/$path"]
+        }
+        .Eztv => ["https://eztvx.to/api/get-torrents?imdb_id=${encode(q.imdb.replace("tt", ""))}&page=1"]
+        .Nyaa => ["https://nyaa.si/?q=${encode(q.text)}&p=1&c=$cat"]
+        .X1337 => {
+            let text = encode(q.text.trim()).replace("+", "%20")
+            [if cat.is_empty() { "https://1337x.to/search/$text/1/" } else { "https://1337x.to/category-search/$text/$cat/1/" }]
+        }
+        // Titles only (whole-text matches bury the film under popular items that mention it); lending-only items have no torrent.
+        .Archive => ["https://archive.org/advancedsearch.php?q=${encode("title:(${q.text}) AND mediatype:($cat) AND -access-restricted-item:true")}&fl[]=identifier&fl[]=title&fl[]=item_size&fl[]=downloads&fl[]=publicdate&rows=60&page=1&output=json"]
+        .Torznab => torznab_url(s, q, cat)
+    }
+}
+
+/// The feed address plus `api?t=search`. Jackett gives ".../torznab/", Prowlarr ".../1/"; an address already ending in
+/// "/api", or already holding the key, is kept as it is.
+fn torznab_url(s: Source, q: Query, cat: str) -> Vec<str> {
+    let given = s.url.trim().clone()
+    let mark = ht.util.find(given, "?") ?? given.len()
+    let base = given[0u64..mark].clone()
+    while base.ends_with("/") { base = base[0u64..(base.len() - 1u64)].clone() }
+    if !ht.settings.is_web(base) || ht.util.parse_url(base).is_none() { return [] }
+    let params = ht.settings.Props.new()
+    if mark < given.len() {
+        let rest = given[(mark + 1u64)..given.len()].clone()
+        for part in rest.split("&") {
+            if ht.util.find(part, "=") is .Some(eq) { params.set(part[0u64..eq].clone(), ht.util.percent_decode(part[(eq + 1u64)..part.len()], true)) }
+        }
+    }
+    if !q.imdb.is_empty() && q.text.trim().is_empty() {
+        params.set("t", "movie")
+        params.set("imdbid", if q.imdb.starts_with("tt") { q.imdb[2u64..q.imdb.len()].clone() } else { q.imdb.clone() })
+    } else {
+        params.set("t", "search")
+        params.set("q", q.text)
+    }
+    if !cat.is_empty() { params.set("cat", cat) }
+    if !s.key.trim().is_empty() { params.set("apikey", s.key.trim()) }
+    [params.query(if base.ends_with("/api") { "$base?" } else { "$base/api?" })]
+}
+
+pub fn magnet(hash: str, name: str) -> str {
+    let out = "magnet:?xt=urn:btih:$hash&dn=${encode(name)}"
+    for i in 0u64..7u64 { out = "$out&tr=${encode(ht.trackers.PUBLIC[i])}" }
+    out
+}
+
+/// The info hash in a magnet link, in capitals.
+pub fn hash_of(link: str) -> str {
+    let at = ht.util.find(link, "xt=urn:btih:") ?? return ""
+    let rest = link[(at + 12u64)..link.len()].clone()
+    let end = ht.util.find(rest, "&") ?? rest.len()
+    upper(rest[0u64..end])
+}
+
+fn upper(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let b: [u8] = text
+    for i in 0u64..b.len() { out.push_byte(if b[i] >= 'a' && b[i] <= 'z' { b[i] - 32u8 } else { b[i] }) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Sizes like "1.4 GiB" or "700 MB", both read as binary units; -1 when it is no size.
+pub fn file_size(text: str) -> i64 {
+    let parts = ht.util.words(text)
+    if parts.len() != 2u64 { return -1i64 }
+    let v = std.num.parse_f64(parts[0].replace(",", "")) ?? return -1i64
+    let unit = upper(parts[1])
+    let scale = if unit == "B" || unit == "BYTES" { 1.0 }
+        else if unit == "KB" || unit == "KIB" { 1024.0 }
+        else if unit == "MB" || unit == "MIB" { 1048576.0 }
+        else if unit == "GB" || unit == "GIB" { 1073741824.0 }
+        else if unit == "TB" || unit == "TIB" { 1099511627776.0 }
+        else { return -1i64 }
+    if !(v >= 0.0 && v < 1000000.0) { return -1i64 }
+    (v * scale).to_i64()
+}
+
+// ---- Reading answers ----
+
+/// A text or number field as text; "" when missing.
+fn field(v: std.json.Value, key: str) -> str {
+    let f = v.get_view(key) ?? return ""
+    match f.as_str() {
+        .Some(t) => t
+        .None => if f.is_number() { f.encode() } else { "" }
+    }
+}
+
+/// A whole number, also when the source quotes it; -1 when missing.
+fn number(v: std.json.Value, key: str) -> i64 {
+    let text = field(v, key)
+    let whole = std.num.parse_u64(text) ?? return (std.num.parse_f64(text) ?? -1.0).to_i64()
+    if whole > 0x7fffffffffffffffu64 { -1i64 } else { whole.to_i64() }
+}
+
+fn or_unknown(title: str) -> str { if title.is_empty() { "<unknown>" } else { title.clone() } }
+
+/// The torrents in a source's answer, or what went wrong.
+pub fn Source.read(s: Source, body: str) -> (Vec<Hit>, str) {
+    match s.kind {
+        .Nyaa => (read_nyaa(body), "")
+        .X1337 => (read_1337x(body), "")
+        .Torznab => read_torznab(body, s.name)
+        _ => {
+            let none: Vec<Hit> = []
+            let v = std.json.Value.parse(body) ?? return (none, "The answer is not valid JSON")
+            (match s.kind {
+                .PirateBay => read_bay(v)
+                .Yts => read_yts(v)
+                .Eztv => read_eztv(v)
+                _ => read_archive(v)
+            }, "")
+        }
+    }
+}
+
+fn read_bay(v: std.json.Value) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    for i in 0u64..v.len() {
+        let x = v.at_view(i) ?? break
+        let hash = field(x, "info_hash")
+        // An empty result is one entry with a hash of zeros.
+        if hash.replace("0", "").is_empty() { continue }
+        let title = or_unknown(field(x, "name"))
+        let id = field(x, "id")
+        out.push(Hit {
+            source: "PirateBay", title: title.clone(), magnet: magnet(hash, title), size: number(x, "size"), seeds: number(x, "seeders"),
+            peers: number(x, "leechers"), info: if id.is_empty() { "" } else { "https://thepiratebay.org/description.php?id=$id" }, hash,
+        })
+    }
+    out
+}
+
+fn read_movie(m: std.json.Value, mut out: Vec<Hit>) {
+    if number(m, "id") <= 0i64 { return }
+    let long = field(m, "title_long")
+    let title = or_unknown(if long.is_empty() { field(m, "title") } else { long })
+    let list = m.get_view("torrents") ?? return
+    for i in 0u64..list.len() {
+        let x = list.at_view(i) ?? break
+        let hash = field(x, "hash")
+        if hash.is_empty() { continue }
+        let full = title.clone()
+        let quality = field(x, "quality")
+        let kind = field(x, "type")
+        if !quality.is_empty() { full = "$full $quality" }
+        if !kind.is_empty() { full = "$full $kind" }
+        let page = field(m, "url")
+        out.push(Hit {
+            source: "YTS", title: full, magnet: magnet(hash, title), size: number(x, "size_bytes"), seeds: number(x, "seeds"),
+            peers: number(x, "peers"), info: if page.is_empty() { field(x, "url") } else { page }, hash,
+        })
+    }
+}
+
+fn read_yts(v: std.json.Value) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let data = v.get_view("data") ?? return out
+    if data.get_view("movie") is .Some(m) {
+        read_movie(m, mut out)
+        return out
+    }
+    let list = data.get_view("movies") ?? return out
+    for i in 0u64..list.len() { read_movie(list.at_view(i) ?? break, mut out) }
+    out
+}
+
+fn read_eztv(v: std.json.Value) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let list = v.get_view("torrents") ?? return out
+    for i in 0u64..list.len() {
+        let x = list.at_view(i) ?? break
+        let link = field(x, "magnet_url")
+        if link.is_empty() { continue }
+        let title = or_unknown(field(x, "title"))
+        let slug = ht.util.ascii_lower(title).replace(" ", "-").replace("_", "-")
+        if slug.ends_with("-eztv") { slug = slug[0u64..(slug.len() - 5u64)].clone() }
+        let id = field(x, "id")
+        out.push(Hit {
+            source: "EZTV", title, hash: hash_of(link), magnet: link, size: number(x, "size_bytes"), seeds: number(x, "seeds"),
+            peers: number(x, "peers"), info: if id.is_empty() { "" } else { "https://eztvx.to/ep/$id/$slug/" },
+        })
+    }
+    out
+}
+
+fn read_archive(v: std.json.Value) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let reply = v.get_view("response") ?? return out
+    let docs = reply.get_view("docs") ?? return out
+    for i in 0u64..docs.len() {
+        let x = docs.at_view(i) ?? break
+        let id = field(x, "identifier")
+        if id.is_empty() { continue }
+        // The title is text, or a list of them.
+        let title = field(x, "title")
+        if x.get_view("title") is .Some(t) { if t.is_array() { if t.at_view(0u64) is .Some(one) { title = one.as_str() ?? "" } } }
+        let size = number(x, "item_size")
+        out.push(Hit {
+            source: "Internet Archive", title: if title.trim().is_empty() { id.clone() } else { title }, size: if size > 0i64 { size } else { -1i64 },
+            info: "https://archive.org/details/$id", torrent: "https://archive.org/download/$id/${id}_archive.torrent",
+        })
+    }
+    out
+}
+
+fn small(text: str) -> i64 {
+    let v = std.num.parse_u64(text.trim()) ?? return -1i64
+    if v > 1000000000u64 { -1i64 } else { v.to_i64() }
+}
+
+fn absolute(base: str, href: str) -> str { if href.starts_with("/") { "$base$href" } else { href.clone() } }
+
+/// The rows of the page's table with this class.
+fn table_rows(html: str, class: str) -> Vec<ht.markup.Element> {
+    for t in ht.markup.elements(html, "table") {
+        if t.has_class(class) {
+            let body = ht.markup.first(t.inner, "tbody") ?? continue
+            return ht.markup.elements(body.inner, "tr")
+        }
+    }
+    []
+}
+
+fn read_nyaa(html: str) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    for row in table_rows(html, "torrent-list") {
+        let cells = ht.markup.elements(row.inner, "td")
+        if cells.len() < 7u64 { continue }
+        // The last link names the torrent; one before it can count its comments.
+        let links = ht.markup.elements(cells[1].inner, "a")
+        if links.is_empty() { continue }
+        let link = links[links.len() - 1u64].clone()
+        let found = ""
+        for a in ht.markup.elements(cells[2].inner, "a") {
+            let href = a.attr("href") ?? ""
+            if href.starts_with("magnet:") { found = href }
+        }
+        let seeds = small(ht.markup.plain(cells[5].inner))
+        if found.is_empty() || seeds < 0i64 { continue }
+        let title = link.attr("title") ?? ""
+        out.push(Hit {
+            source: "Nyaa", title: if title.trim().is_empty() { ht.markup.plain(link.inner) } else { title },
+            hash: hash_of(found), magnet: found, size: std.num.max(file_size(ht.markup.plain(cells[3].inner)), 0i64), seeds,
+            peers: std.num.max(small(ht.markup.plain(cells[6].inner)), 0i64), info: absolute("https://nyaa.si", link.attr("href") ?? ""),
+        })
+    }
+    out
+}
+
+fn read_1337x(html: str) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    for row in table_rows(html, "table-list") {
+        let hit = Hit { source: "1337x", title: "", size: 0i64, peers: 0i64 }
+        for cell in ht.markup.elements(row.inner, "td") {
+            if cell.has_class("name") {
+                for a in ht.markup.elements(cell.inner, "a") {
+                    let href = a.attr("href") ?? ""
+                    if hit.info.is_empty() && ht.util.find(href, "/torrent/").is_some() {
+                        hit.info = absolute("https://1337x.to", href)
+                        hit.title = ht.markup.plain(a.inner)
+                    }
+                }
+            } else if cell.has_class("seeds") { hit.seeds = small(ht.markup.plain(cell.inner)) }
+            else if cell.has_class("leeches") { hit.peers = std.num.max(small(ht.markup.plain(cell.inner)), 0i64) }
+            else if cell.has_class("size") {
+                // The size cell also holds a hidden copy of the seed count.
+                let end = ht.util.find(cell.inner, "<") ?? cell.inner.len()
+                hit.size = std.num.max(file_size(cell.inner[0u64..end]), 0i64)
+            }
+        }
+        if !hit.info.is_empty() && hit.seeds >= 0i64 { out.push(hit) }
+    }
+    out
+}
+
+/// The magnet link on a 1337x torrent page ("" when there is none).
+pub fn page_magnet(html: str) -> str {
+    for a in ht.markup.elements(html, "a") {
+        let href = a.attr("href") ?? ""
+        if href.starts_with("magnet:") { return href }
+    }
+    ""
+}
+
+fn child(item: str, tag: str) -> str {
+    match ht.markup.first(item, tag) {
+        .Some(e) => ht.markup.plain(e.inner)
+        .None => ""
+    }
+}
+
+/// A Torznab RSS answer. A magnet beats the .torrent address; an `<error>` answer becomes the source's error.
+fn read_torznab(xml: str, name: str) -> (Vec<Hit>, str) {
+    let out: Vec<Hit> = []
+    if ht.markup.first(xml, "error") is .Some(e) {
+        let why = e.attr("description") ?? ""
+        return (out, if why.trim().is_empty() { "error ${e.attr("code") ?? ""}" } else { why })
+    }
+    for item in ht.markup.elements(xml, "item") {
+        let extra = ht.settings.Props.new()
+        for a in ht.markup.elements(item.inner, "torznab:attr") { extra.set(a.attr("name") ?? "", a.attr("value") ?? "") }
+        let link = child(item.inner, "link")
+        let enclosure = match ht.markup.first(item.inner, "enclosure") {
+            .Some(e) => e.attr("url") ?? ""
+            .None => ""
+        }
+        let found = extra.get("magneturl") ?? ""
+        if !found.starts_with("magnet:") { found = if link.starts_with("magnet:") { link.clone() } else { "" } }
+        let file = if enclosure.starts_with("http") { enclosure } else if link.starts_with("http") { link } else { "" }
+        let title = child(item.inner, "title")
+        if title.is_empty() || (found.is_empty() && file.is_empty()) { continue }
+        let size = child(item.inner, "size")
+        let hash = upper(extra.get("infohash") ?? "")
+        if hash.len() != 40u64 { hash = hash_of(found) }
+        let info = child(item.inner, "comments")
+        let guid = child(item.inner, "guid")
+        if info.is_empty() && guid.starts_with("http") { info = guid }
+        out.push(Hit {
+            source: name.clone(), title, torrent: if found.is_empty() { file } else { "" }, magnet: found,
+            size: whole(if size.is_empty() { extra.get("size") ?? "" } else { size }),
+            seeds: small(extra.get("seeders") ?? ""), peers: small(extra.get("peers") ?? ""),
+            info, hash: if hash.len() == 40u64 { hash } else { "" },
+        })
+    }
+    (out, "")
+}
+
+fn whole(text: str) -> i64 {
+    let v = std.num.parse_u64(text) ?? return -1i64
+    if v > 0x7fffffffffffffffu64 { -1i64 } else { v.to_i64() }
+}
+
+/// The same torrent found by several sources shows once: the copy with the most seeds, naming every source.
+pub fn merge(hits: Vec<Hit>) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let at: Map<str, u64> = Map.new()
+    for h in hits {
+        let link = h.link()
+        let key = if h.hash.len() == 40u64 { upper(h.hash) } else if !link.is_empty() { link } else if !h.info.is_empty() { h.info.clone() } else { "${h.source}${h.title}" }
+        let i = at.get(key) ?? out.len()
+        if i < out.len() {
+            let names = out[i].source.clone()
+            if !names.split(", ").contains(h.source) { names = "$names, ${h.source}" }
+            if h.seeds > out[i].seeds { out[i] = h.clone() }
+            out[i].source = names
+        } else {
+            at.insert(key.clone(), out.len())
+            out.push(h.clone())
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Column { Name, Size, Seeds, Peers, From }
+
+pub fn Column.title(c: Column) -> str { match c { .Name => "Name", .Size => "Size", .Seeds => "Seeds", .Peers => "Peers", .From => "Source" } }
+
+pub fn sort(mut hits: Vec<Hit>, by: Column, down: bool) {
+    if down { hits.sort_by({ a, b => compare(b, a, by) }) } else { hits.sort_by({ a, b => compare(a, b, by) }) }
+}
+
+fn compare(a: Hit, b: Hit, by: Column) -> std.Ordering {
+    match by {
+        .Name => ht.util.ascii_lower(a.title).cmp(ht.util.ascii_lower(b.title))
+        .Size => a.size.cmp(b.size)
+        .Seeds => a.seeds.cmp(b.seeds)
+        .Peers => a.peers.cmp(b.peers)
+        .From => ht.util.ascii_lower(a.source).cmp(ht.util.ascii_lower(b.source))
+    }
+}
+
+/// The IMDb id when the whole text is one ("tt0133093"), or "".
+pub fn imdb_id(text: str) -> str {
+    let low = ht.util.ascii_lower(text.trim())
+    if !low.starts_with("tt") || low.len() < 7u64 { return "" }
+    let b: [u8] = low
+    for i in 2u64..b.len() { if b[i] < '0' || b[i] > '9' { return "" } }
+    low
+}

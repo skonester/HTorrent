@@ -1,0 +1,174 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0.
+/// Sockets the engine keeps as plain numbers, so its state can be moved and copied freely.
+namespace ht.net
+
+pub fn close(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+}
+
+/// A non-blocking UDP socket on `port` (0 for any), or -1.
+pub fn udp(v6: bool, port: u16) -> i32 needs { std.sys.Net } {
+    let fd = std.sys.Net.socket(if v6 { .V6 } else { .V4 }, .Datagram) ?? return -1i32
+    let addr = if v6 { std.sys.SocketAddr.unspecified_v6(port) } else { std.sys.SocketAddr.unspecified(port) }
+    if v6 { std.sys.Net.set_v6_only(fd, true) ?? () }
+    let ok = try {
+        std.sys.Net.bind(fd, addr)?
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch { _ => false }
+    if !ok {
+        std.sys.Net.close_quiet(move fd)
+        return -1i32
+    }
+    std.os.into_raw(move fd)
+}
+
+pub fn port_of(raw: i32) -> u16 needs { std.sys.Net } {
+    if raw < 0i32 { return 0u16 }
+    let fd = std.os.from_raw(raw)
+    let port = std.sys.Net.local_port(fd) ?? 0u16
+    let _ = std.os.into_raw(move fd)
+    port
+}
+
+pub fn send_to(raw: i32, to: ht.util.Addr, data: [u8]) -> bool needs { std.sys.Net } {
+    if raw < 0i32 { return false }
+    let fd = std.os.from_raw(raw)
+    let sent = std.sys.Net.send_to(fd, to.to_socket(), data) ?? 0u64
+    let _ = std.os.into_raw(move fd)
+    sent == data.len()
+}
+
+/// The next waiting datagram and who sent it.
+pub fn recv_from(raw: i32, mut into: std.bytes.Bytes) -> Option<ht.util.Addr> needs { std.sys.Net } {
+    into.clear()
+    if raw < 0i32 { return .None }
+    let fd = std.os.from_raw(raw)
+    // Windows reports an earlier "port unreachable" as an error on the next read; that isn't the end of the queue.
+    let from: Option<ht.util.Addr> = .None
+    let tries = 0u64
+    while tries < 16u64 {
+        tries += 1u64
+        let blocked = false
+        from = try {
+            .Some(ht.util.Addr.from_socket(std.sys.Net.recv_from(fd, mut into, 65535u64)?.addr))
+        } catch {
+            err => {
+                if err.kind is .WouldBlock { blocked = true }
+                .None
+            }
+        }
+        if from.is_some() || blocked { break }
+    }
+    let _ = std.os.into_raw(move fd)
+    from
+}
+
+/// Sends small messages at once instead of collecting them.
+pub fn no_delay(raw: i32) needs { ht.os.Win } {
+    if raw < 0i32 { return }
+    let fd = std.os.from_raw(raw)
+    let _ = std.os.with_win32_socket(fd.borrow(), { s => ht.os.Win.no_delay(s) })
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Who a connected socket talks to.
+pub fn peer_of(raw: i32) -> Option<ht.util.Addr> needs { ht.os.Win } {
+    if raw < 0i32 { return .None }
+    let out: [u8; 18] = [0u8; 18]
+    let fd = std.os.from_raw(raw)
+    let ok = std.os.with_win32_socket(fd.borrow(), { s => ht.os.Win.peer_of(s, mut out) }) ?? 0i32
+    let _ = std.os.into_raw(move fd)
+    if ok == 0i32 { return .None }
+    .Some(ht.util.Addr.from_v6_bytes(out, 0u64, ht.util.read_u16_be(out, 16u64)))
+}
+
+/// The socket for local discovery, joined to its group on every network card, or -1.
+pub fn lsd_open(v6: bool) -> i32 needs { std.sys.Net, ht.os.Win } {
+    let fd = std.sys.Net.socket(if v6 { .V6 } else { .V4 }, .Datagram) ?? return -1i32
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let ok = std.os.with_win32_socket(fd.borrow(), { s => ht.os.Win.lsd_open(s, if v6 { 1i32 } else { 0i32 }) }) ?? 0i32
+    if ok == 0i32 {
+        std.sys.Net.close_quiet(move fd)
+        return -1i32
+    }
+    std.os.into_raw(move fd)
+}
+
+pub fn lsd_send(raw: i32, v6: bool, data: [u8]) needs { ht.os.Win } {
+    if raw < 0i32 { return }
+    let fd = std.os.from_raw(raw)
+    let _ = std.os.with_win32_socket(fd.borrow(), { s => ht.os.Win.lsd_send(s, if v6 { 1i32 } else { 0i32 }, data) })
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Listens at `at`, or on any free port when another program has it. Returns the socket and its port.
+pub fn listen(at: ht.util.Addr, fallback: bool) -> (i32, u16) needs { std.sys.Net } {
+    let options = std.sys.ListenOptions { reuse_addr: false, backlog: 128i32 }
+    let first: Option<std.os.Fd> = try { .Some(std.sys.Net.listen(at.to_socket(), options)?) } catch { _ => .None }
+    let got: Option<std.os.Fd> = match move first {
+        .Some(fd) => .Some(move fd)
+        .None => if fallback && at.port != 0u16 { try { .Some(std.sys.Net.listen(ht.util.Addr { port: 0u16, ..at }.to_socket(), options)?) } catch { _ => .None } } else { .None }
+    }
+    let .Some(fd) = move got else { return (-1i32, 0u16) }
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    let actual = std.sys.Net.local_port(fd) ?? at.port
+    (std.os.into_raw(move fd), actual)
+}
+
+/// The next waiting connection, non-blocking, or -1.
+pub fn accept(listener: i32) -> i32 needs { std.sys.Net } {
+    if listener < 0i32 { return -1i32 }
+    let l = std.os.from_raw(listener)
+    let got: Option<std.os.Fd> = try { .Some(std.sys.Net.accept_nonblocking(l)?) } catch { _ => .None }
+    let _ = std.os.into_raw(move l)
+    match move got {
+        .Some(fd) => std.os.into_raw(move fd)
+        .None => -1i32
+    }
+}
+
+/// Sends what the socket takes now and drops it from `out`; false when the connection is gone.
+pub fn flush(raw: i32, mut out: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    if raw < 0i32 { return false }
+    let fd = std.os.from_raw(raw)
+    let sent = 0u64
+    let total = out.len()
+    let alive = true
+    while sent < total {
+        let n = try { std.sys.Net.send_from(fd, out, sent)? } catch {
+            err => {
+                if !(err.kind is .WouldBlock) { alive = false }
+                0u64
+            }
+        }
+        if n == 0u64 { break }
+        sent += n
+    }
+    let _ = std.os.into_raw(move fd)
+    if sent > 0u64 { out.consume(sent) }
+    alive
+}
+
+/// Reads what is waiting, up to about `max` bytes; false when the connection is gone.
+pub fn fill(raw: i32, mut into: std.bytes.Bytes, max: u64) -> bool needs { std.sys.Net } {
+    if raw < 0i32 { return false }
+    let fd = std.os.from_raw(raw)
+    let start = into.len()
+    let alive = true
+    while into.len() < start + max {
+        let blocked = false
+        let n = try { std.sys.Net.recv_upto(fd, mut into, 262144u64)? } catch {
+            err => {
+                if err.kind is .WouldBlock { blocked = true }
+                0u64
+            }
+        }
+        if n == 0u64 {
+            alive = blocked
+            break
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    alive
+}

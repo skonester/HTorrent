@@ -1,0 +1,176 @@
+/// Windows features that Blood's std has no API for; the C side is `win/os_win.c`.
+namespace ht.os
+
+pub shareable extern service Win {
+    fn http_start(url: [u8], method: [u8], headers: [u8], body: [u8], timeout_ms: i32, redirects: i32, max: u64) -> u64 = "ht_http_start"
+    fn http_done(h: u64) -> i32 = "ht_http_done"
+    fn http_status(h: u64) -> i32 = "ht_http_status"
+    fn http_len(h: u64) -> u64 = "ht_http_len"
+    fn http_body(h: u64, mut out: [u8]) -> u64 = "ht_http_body"
+    fn http_location(h: u64, mut out: [u8]) -> u64 = "ht_http_location"
+    fn http_free(h: u64) = "ht_http_free"
+    fn file_info(path: [u8], mut out: [u64]) -> i32 = "ht_file_info"
+    fn open_folder(path: [u8]) -> i32 = "ht_open_folder"
+    fn player_start(command: [u8], url: [u8]) -> i32 = "ht_player_start"
+    fn browse(url: [u8]) -> i32 = "ht_browse"
+    fn registry_set(key: [u8], value: [u8]) -> i32 = "ht_registry_set"
+    fn stdin_read(mut out: [u8]) -> i64 = "ht_stdin_read"
+    fn stdout_write(data: [u8]) -> i32 = "ht_stdout_write"
+    fn raise_window(title: [u8]) = "ht_raise_window"
+    fn allow_foreground() = "ht_allow_foreground"
+    fn message(text: [u8]) = "ht_message"
+    fn errors_to(path: [u8]) = "ht_errors_to"
+    fn local_ip_for(ip: u32) -> u32 = "ht_local_ip_for"
+    fn dialog_start(kind: i32, title: [u8], text: [u8]) -> u64 = "ht_dialog_start"
+    fn dialog_done(h: u64) -> i32 = "ht_dialog_done"
+    fn dialog_take(h: u64, mut out: [u8]) -> u64 = "ht_dialog_take"
+    fn toolbar_icon(index: i32, mut out: [u8]) -> i32 = "ht_toolbar_icon"
+    fn copy_text(text: [u8]) -> i32 = "ht_copy_text"
+    fn lock_file(path: [u8]) -> i32 = "ht_lock_file"
+    fn start_app(exe: [u8], arg: [u8]) -> i32 = "ht_start_app"
+    fn dns_start(host: [u8]) -> u64 = "ht_dns_start"
+    fn dns_done(h: u64) -> i32 = "ht_dns_done"
+    fn dns_take(h: u64, mut out: [u8]) -> u64 = "ht_dns_take"
+    fn dns_free(h: u64) = "ht_dns_free"
+    fn no_delay(socket: u64) = "ht_no_delay"
+    fn peer_of(socket: u64, mut out: [u8]) -> i32 = "ht_peer_of"
+    fn lsd_open(socket: u64, v6: i32) -> i32 = "ht_lsd_open"
+    fn lsd_send(socket: u64, v6: i32, data: [u8]) = "ht_lsd_send"
+}
+
+/// Starts looking a host name up; poll it with `dns_poll`.
+pub fn dns_begin(host: str) -> u64 needs { Win } { Win.dns_start(host) }
+
+/// The host's addresses with `port` once the lookup ended (none when it failed), or `.None` while it runs.
+pub fn dns_poll(h: u64, port: u16) -> Option<Vec<ht.util.Addr>> needs { Win } {
+    let out: Vec<ht.util.Addr> = []
+    if h == 0u64 { return .Some(out) }
+    if Win.dns_done(h) == 0i32 { return .None }
+    let raw = Vec.filled<u8>(272u64, 0u8)
+    let n = Win.dns_take(h, mut raw.slice_mut(0u64, 272u64))
+    Win.dns_free(h)
+    for i in 0u64..n {
+        let at = i * 17u64
+        out.push(if raw[at] == 4u8 { ht.util.Addr.v4(ht.util.read_u32_be(raw, at + 1u64), port) } else { ht.util.Addr.from_v6_bytes(raw, at + 1u64, port) })
+    }
+    .Some(out)
+}
+
+/// Windows' own dialogs. `text` is the folder a file dialog opens in, or the message.
+@derive(Copy, Eq)
+pub enum Dialog { Torrents, Folder, Error, Info, Confirm }
+
+/// Opens a dialog over the active window; poll it with `dialog_poll`. 0 when it could not open.
+pub fn dialog(d: Dialog, title: str, text: str) -> u64 needs { Win } {
+    let kind = match d { .Torrents => 0i32, .Folder => 1i32, .Error => 2i32, .Info => 3i32, .Confirm => 4i32 }
+    Win.dialog_start(kind, title, text)
+}
+
+/// The chosen paths, or "yes", once the dialog closed (nothing when it was cancelled); `.None` while it is open.
+pub fn dialog_poll(h: u64) -> Option<Vec<str>> needs { Win } {
+    let out: Vec<str> = []
+    if h == 0u64 { return .Some(out) }
+    if Win.dialog_done(h) == 0i32 { return .None }
+    let raw = Vec.filled<u8>(262144u64, 0u8)
+    let n = Win.dialog_take(h, mut raw.slice_mut(0u64, 262144u64))
+    for line in ht.util.lines(std.text.from_utf8_lossy(raw[0u64..n])) { if !line.is_empty() { out.push(line.clone()) } }
+    .Some(out)
+}
+
+pub struct HttpRequest {
+    pub url: str
+    pub method: str = "GET"
+    /// Extra header lines, each ending in CRLF.
+    pub headers: str = ""
+    pub body: Vec<u8> = []
+    pub timeout_ms: i32 = 15000i32
+    pub redirects: bool = true
+    pub max: u64 = 2097152u64
+}
+
+pub struct HttpReply {
+    /// The HTTP status, or 0 when there was no answer (`error` says why).
+    pub status: u64
+    pub error: str
+    pub location: str
+    pub body: Vec<u8>
+}
+
+pub fn HttpReply.ok(r: HttpReply) -> bool { r.status >= 200u64 && r.status < 300u64 }
+
+/// What went wrong, in words for the user.
+pub fn HttpReply.problem(r: HttpReply) -> str {
+    if r.status == 0u64 { r.error.clone() } else { "HTTP ${r.status}" }
+}
+
+/// Starts a request; 0 when it could not start. Poll it with `http_poll`.
+pub fn http_begin(q: HttpRequest) -> u64 needs { Win } {
+    Win.http_start(q.url, q.method, q.headers, q.body, q.timeout_ms, if q.redirects { 1i32 } else { 0i32 }, q.max)
+}
+
+/// The reply once the request ended (its handle is then used up), or `.None` while it runs.
+pub fn http_poll(h: u64) -> Option<HttpReply> needs { Win } {
+    if h == 0u64 { return .Some(HttpReply { status: 0u64, error: "The request could not start", location: "", body: [] }) }
+    if Win.http_done(h) == 0i32 { return .None }
+    let status = Win.http_status(h)
+    let n = Win.http_len(h)
+    let body = Vec.filled<u8>(n, 0u8)
+    if n > 0u64 { let _ = Win.http_body(h, mut body.slice_mut(0u64, n)) }
+    let loc = Vec.filled<u8>(8192u64, 0u8)
+    let ln = Win.http_location(h, mut loc.slice_mut(0u64, 8192u64))
+    let location = std.text.from_utf8_lossy(loc[0u64..ln])
+    Win.http_free(h)
+    if status <= 0i32 {
+        return .Some(HttpReply { status: 0u64, error: http_error(status), location: "", body: [] })
+    }
+    .Some(HttpReply { status: status.to_u64(), error: "", location: move location, body: move body })
+}
+
+priv fn http_error(status: i32) -> str {
+    match status {
+        -1i32 => "The reply is too large"
+        -12002i32 => "Timed out"
+        -12007i32 => "The server name was not found"
+        -12029i32 => "Could not connect"
+        -12030i32 => "The connection was closed"
+        -12175i32 => "The secure connection failed"
+        -12005i32 => "The address is not valid"
+        -12006i32 => "The address is not valid"
+        _ => "Network error ${-status}"
+    }
+}
+
+/// Runs a request and waits for its reply. The wait lends this task's thread to others.
+pub fn http(q: HttpRequest) -> HttpReply needs { Win, std.tasks.Tasks, std.sys.Clock } {
+    let h = http_begin(q)
+    loop {
+        match http_poll(h) {
+            .Some(r) => return r
+            .None => std.tasks.sleep(std.time.millis(15i64)) ?? ()
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct FileInfo {
+    pub size: u64
+    /// 100 ns steps since 1601.
+    pub created: u64
+    pub modified: u64
+    pub is_dir: bool
+    pub is_link: bool
+}
+
+pub fn FileInfo.modified_ms(f: FileInfo) -> u64 {
+    let ms = f.modified / 10000u64
+    if ms > 11644473600000u64 { ms - 11644473600000u64 } else { 0u64 }
+}
+
+pub fn file_info(path: str) -> Option<FileInfo> needs { Win } {
+    let out: [u64; 4] = [0u64; 4]
+    if Win.file_info(path, mut out) == 0i32 { return .None }
+    .Some(FileInfo {
+        size: out[0], created: out[1], modified: out[2],
+        is_dir: (out[3] & 16u64) != 0u64, is_link: (out[3] & 1024u64) != 0u64,
+    })
+}

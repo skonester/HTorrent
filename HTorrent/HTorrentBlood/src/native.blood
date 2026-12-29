@@ -1,0 +1,119 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0.
+/// Lets the HTorrent browser extension reach the app. Browsers start HTorrent.exe with the extension's address as the
+/// first argument and talk to it over stdin and stdout (native messaging: a 4-byte length, then JSON).
+namespace ht.native
+
+const HOST: str = "com.htorrent.host"
+const ORIGIN: str = "chrome-extension://mkkgfjdkaddkodnijcocbnabggljjlcn/"
+const MAX_MESSAGE: u64 = 1048576u64
+/// Each browser looks in its own place. Thorium and other Chromium builds use the Chromium key.
+const BROWSERS: [str; 5] = ["Google\\Chrome", "Chromium", "Microsoft\\Edge", "BraveSoftware\\Brave-Browser", "Vivaldi"]
+
+pub fn is_browser_launch(first: str) -> bool { ht.util.ascii_lower(first).starts_with("chrome-extension://") }
+
+pub fn manifest(exe: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\n  \"name\": \"$HOST\",\n  \"description\": \"HTorrent\",\n  \"path\": ")
+    ht.util.push_json_str(mut out, exe)
+    out.push_str(",\n  \"type\": \"stdio\",\n  \"allowed_origins\": [\n    \"$ORIGIN\"\n  ]\n}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Tells every supported browser where this program is. Runs on each launch, so a moved install repairs itself.
+pub fn register(exe: str, folder: str) needs { std.sys.Fs, ht.os.Win } {
+    std.sys.Fs.make_dir_all(folder) ?? ()
+    let path = "$folder\\$HOST.json"
+    let b = std.bytes.Bytes.with_capacity(512u64)
+    b.push_str(manifest(exe))
+    if !ht.util.save_file(path, std.bytes.Bytes.into_vec(move b)) { return }
+    for i in 0u64..5u64 { let _ = ht.os.Win.registry_set("Software\\${BROWSERS[i]}\\NativeMessagingHosts\\$HOST", path) }
+}
+
+/// What a message asks for.
+pub enum Ask {
+    Nothing
+    /// Open HTorrent with this argument ("" for none).
+    Open(str)
+    Refuse(str)
+}
+
+fn text_of(v: std.json.Value, key: str) -> str {
+    let field = v.get_view(key) ?? return ""
+    field.as_str() ?? ""
+}
+
+pub fn is_magnet(link: str) -> bool {
+    let low = ht.util.ascii_lower(link)
+    if link.len() > 8192u64 || !low.starts_with("magnet:?") || !low.contains("xt=urn:btih:") { return false }
+    let b: [u8] = link
+    for i in 0u64..b.len() { if b[i] <= 32u8 || b[i] == '"' { return false } }
+    true
+}
+
+pub fn is_torrent_file(path: str) -> bool needs { ht.os.Win } {
+    if !ht.util.ascii_lower(path).ends_with(".torrent") || path.contains("\"") || ht.settings.clean_folder(path).is_none() { return false }
+    match ht.os.file_info(path) {
+        .Some(f) => !f.is_dir && f.size <= 33554432u64
+        .None => false
+    }
+}
+
+pub fn read_ask(message: [u8]) -> Ask needs { ht.os.Win } {
+    let v = std.json.Value.parse_bytes(message) ?? return .Refuse("The message is not valid JSON")
+    let kind = text_of(v, "type")
+    if kind == "ping" { .Nothing }
+    else if kind == "open" { .Open("") }
+    else if kind == "add-magnet" {
+        let link = text_of(v, "url")
+        if is_magnet(link) { .Open(link) } else { .Refuse("That is not a magnet link") }
+    } else if kind == "add-file" {
+        let path = text_of(v, "path")
+        if is_torrent_file(path) { .Open(path) } else { .Refuse("That is not a .torrent file") }
+    } else { .Refuse("Unknown request") }
+}
+
+/// The answer to one message, with its length in front.
+pub fn answer(problem: str) -> std.bytes.Bytes {
+    let json = std.bytes.Bytes.with_capacity(128u64)
+    json.push_str(if problem.is_empty() { "{\"ok\":true" } else { "{\"ok\":false,\"error\":" })
+    if !problem.is_empty() { ht.util.push_json_str(mut json, problem) }
+    json.push_str(",\"version\":\"${ht.util.VERSION}\"}")
+    let out = std.bytes.Bytes.with_capacity(json.len() + 4u64)
+    for i in 0u64..4u64 { out.push_byte(((json.len() >> (8u64 * i)) & 255u64).to_u8()) }
+    out.push_bytes(json)
+    out
+}
+
+fn read_exactly(n: u64) -> Option<Vec<u8>> needs { ht.os.Win } {
+    let out = Vec.filled<u8>(n, 0u8)
+    let done = 0u64
+    while done < n {
+        let got = ht.os.Win.stdin_read(mut out.slice_mut(done, n))
+        if got <= 0i64 { return .None }
+        done += got.to_u64()
+    }
+    .Some(out)
+}
+
+/// Answers the extension until the browser closes the connection.
+pub fn serve(origin: str, exe: str) -> u8 needs { ht.os.Win } {
+    if ht.util.ascii_lower(origin) != ORIGIN { return 1u8 }
+    loop {
+        let head = read_exactly(4u64) ?? break
+        let n = head[0].to_u64() | (head[1].to_u64() << 8u64) | (head[2].to_u64() << 16u64) | (head[3].to_u64() << 24u64)
+        if n == 0u64 || n > MAX_MESSAGE { break }
+        let body = read_exactly(n) ?? break
+        let problem = match read_ask(body) {
+            .Nothing => ""
+            .Refuse(why) => why
+            .Open(arg) => {
+                // The running HTorrent, or a new one, takes the argument.
+                ht.os.Win.allow_foreground()
+                if ht.os.Win.start_app(exe, if arg.is_empty() { "" } else { "\"$arg\"" }) != 0i32 { "" } else { "HTorrent did not start" }
+            }
+        }
+        let reply = answer(problem)
+        if ht.os.Win.stdout_write(reply) == 0i32 { break }
+    }
+    0u8
+}

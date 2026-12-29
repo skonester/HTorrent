@@ -1,0 +1,624 @@
+// Portions adapted from Dlora (https://github.com/Amitk2108/dlora). Copyright (C) 2026 Amit Kumar and the Dlora contributors.
+// Modified for HTorrent by Skonester on 2026-12-28. Licensed under GPL-3.0; see android/DLORA-NOTICE.md.
+/// Everything around the engine that isn't the window: settings, the tracker list and blocklist, the watch folder, links
+/// to .torrent files, search, and launches from other programs. One background task does it all; the window sends it `Do`s
+/// and reads its `Board`.
+namespace ht.app
+
+const MAX_TORRENT: u64 = 33554432u64
+const DAY_MS: u64 = 86400000u64
+const HINT: str = "Type a title and press Enter. An IMDb id (e.g. tt0133093) also searches YTS and EZTV by id."
+
+pub enum Do {
+    AddFiles(Vec<str>)
+    /// A magnet link, or a web address of a .torrent file.
+    AddLink(str)
+    Save(ht.settings.Settings)
+    Indexers(Vec<ht.settings.Indexer>)
+    OpenFolder(str)
+    CopyMagnet(str)
+    Stream { url: str, title: str }
+    /// Open a web page.
+    Browse(str)
+    /// `on` has one flag for each of the board's sources.
+    Search { text: str, category: ht.search.Category, on: Vec<bool> }
+    Download(ht.search.Hit)
+    /// Something the engine reported, for the error log.
+    Log { source: str, text: str }
+}
+
+/// What the window shows besides the engine's own view.
+pub struct Board {
+    pub settings: ht.settings.Settings = ht.settings.Settings {}
+    /// What the tracker list and the blocklist hold, for the Settings window.
+    pub lists: str = ""
+    /// A short message for the status bar, shown for a few seconds.
+    pub notice: str = ""
+    /// Problems to show in a message box; the window takes them.
+    pub errors: Vec<str> = []
+    /// Grows whenever the window should come to the front.
+    pub raise: u64 = 0u64
+    pub indexers: Vec<ht.settings.Indexer> = []
+    pub sources: Vec<ht.search.Source> = []
+    pub searching: bool = false
+    pub search_status: str = HINT
+    /// Changes with `hits`.
+    pub hits_rev: u64 = 0u64
+    pub hits: Vec<ht.search.Hit> = []
+}
+
+/// The window's way to the worker and the engine.
+pub linear struct Handle {
+    acts: std.sync.Sink<Do>
+    board: std.sync.Shared<std.sync.Mutex<Board>>
+    pub engine: ht.engine.Link
+}
+
+pub fn Handle.send(h: Handle, move d: Do) { let _ = h.acts.send(move d) }
+
+/// The board, with the hits left out when they are the ones `rev` already names.
+pub fn Handle.read(h: Handle, rev: u64) -> Board {
+    std.sync.Shared.with_mutex(h.board, { mut b =>
+        let keep: Vec<ht.search.Hit> = []
+        if b.hits_rev == rev { keep = std.mem.replace(mut b.hits, []) }
+        let out = b.clone()
+        if b.hits_rev == rev { b.hits = move keep }
+        b.errors = []
+        out
+    })
+}
+
+pub fn Handle.release(move h: Handle) {
+    let Handle { acts, board, engine } = move h
+    std.sync.Sink.release(move acts)
+    std.sync.Shared.release_mutex(move board)
+    ht.engine.Link.release(move engine)
+}
+
+enum Goal {
+    /// A .torrent file or a page that leads to one; the number counts redirects.
+    Link(u64)
+    Trackers
+    Blocklist
+    Search { gen: u64, source: ht.search.Source, more: Vec<str> }
+    /// The info page of a hit whose magnet link is only there.
+    Page(ht.search.Hit)
+}
+
+struct Job {
+    handle: u64
+    url: str
+    goal: Goal
+}
+
+struct App {
+    /// `.htorrent` in the user's folder.
+    dir: str
+    exe: str
+    settings: ht.settings.Settings
+    jobs: Vec<Job>
+    listed: Vec<str>
+    ranges: u64
+    notice_until: u64
+    next_watch: u64
+    next_lists: u64
+    gen: u64
+    /// Sources of the running search that haven't answered, and what failed.
+    waiting: Vec<str>
+    failed: Vec<str>
+    player: str
+}
+
+pub struct Start {
+    /// The user's folder; HTorrent's own files are in `.htorrent` there.
+    pub home: str
+    pub exe: str
+    pub args: Vec<str>
+    /// False in tests: no DHT, local discovery or router.
+    pub online: bool = true
+}
+
+/// Lines for the error log; stderr leads there once `main` has set it up.
+pub fn log(source: str, text: str) needs { std.sys.Stdio, std.sys.Clock } {
+    std.sys.Stdio.write_err_bytes("${std.time.format_rfc3339(std.sys.Clock.wall())} [$source]\n$text\n\n") ?? ()
+}
+
+pub fn options_of(s: ht.settings.Settings, listed: Vec<str>) -> ht.engine.Options {
+    ht.engine.Options { down: s.down_kib * 1024u64, up: s.up_kib * 1024u64, seed_ratio: s.ratio, seed_minutes: s.minutes, extra: extra_of(s, listed) }
+}
+
+fn extra_of(s: ht.settings.Settings, listed: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if !s.public_trackers { return out }
+    for i in 0u64..7u64 { out.push(ht.trackers.PUBLIC[i].clone()) }
+    for t in listed { if !out.contains(t) { out.push(t.clone()) } }
+    out
+}
+
+/// Runs the engine and the worker while `body` (the window) runs.
+@inline
+pub fn with_app(s: Start, body: |Handle| -> ()) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let dir = "${s.home}\\.htorrent"
+    let port: u64 = 0u64
+    let raw: Vec<u8> = try { std.sys.Random.bytes(2u64)? } catch { _ => [1u8, 2u8] }
+    port = raw[0].to_u64() * 256u64 + raw[1].to_u64()
+    let settings = ht.settings.load("$dir\\settings.properties", "${s.home}\\Downloads\\HTorrent", port)
+    let listed: Vec<str> = ht.trackers.parse_list(std.sys.Fs.read_text("$dir\\tracker-list.txt") ?? "")
+    let indexers = ht.settings.load_indexers("$dir\\torznab.properties")
+    let first = Board { settings: settings.clone(), sources: ht.search.sources(indexers), indexers }
+    let board = std.sync.Shared.new_mutex(first)
+    defer std.sync.Shared.release_mutex(move board)
+    let acts = std.sync.Channel.unbounded<Do>()
+    defer std.sync.Channel.release(move acts)
+    let setup = ht.engine.Setup {
+        dir: "$dir\\session", root: settings.folder.clone(), port: settings.port.to_u16(), resume: settings.resume, online: s.online,
+        options: options_of(settings, listed),
+    }
+    ht.engine.with_engine(setup, { link =>
+        acts.with_receiver { rx =>
+            scope {
+                let a = App {
+                    dir: dir.clone(), exe: s.exe.clone(), settings: settings.clone(), jobs: [], listed: listed.clone(), ranges: 0u64, notice_until: 0u64,
+                    next_watch: 0u64, next_lists: 0u64, gen: 0u64, waiting: [], failed: [], player: "",
+                }
+                let args = s.args.clone()
+                // A task can't take a whole `Link`, only its parts.
+                let cmds = link.cmds.share()
+                let waker = link.waker.share()
+                let views = link.board.share()
+                let worker = fork { work(a, rx, board, cmds, waker, views, args) }
+                let h = Handle { acts: acts.sink(), board: board.share(), engine: link.share() }
+                body(h)
+                Handle.release(move h)
+                std.tasks.Task.join_ok(move worker)
+                std.sync.Sink.release(move cmds)
+                std.sys.Waker.release(move waker)
+                std.sync.Shared.release_mutex(move views)
+            }
+        }
+    })
+}
+
+fn put(board: std.sync.Shared<std.sync.Mutex<Board>>, change: |mut Board| -> ()) {
+    std.sync.Shared.with_mutex(board, { mut b => change(mut b) })
+}
+
+fn App.notice(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, text: str) {
+    a.notice_until = ht.engine.mono_ms() + 6000u64
+    put(board, { mut b => b.notice = text.clone() })
+}
+
+fn App.problem(a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, text: str) needs { std.sys.Stdio, std.sys.Clock } {
+    log("torrent engine", text)
+    put(board, { mut b => b.errors.push(text.clone()) })
+}
+
+fn work(first: App, rx: std.sync.Receiver<Do>, board: std.sync.Shared<std.sync.Mutex<Board>>, cmds: std.sync.Sink<ht.engine.Cmd>, waker: std.sys.Waker,
+    views: std.sync.Shared<std.sync.Mutex<ht.engine.View>>, args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Random, ht.os.Win, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let link = ht.engine.Link.join(cmds, waker, views)
+    let a = first.clone()
+    a.run(rx, board, link, args)
+    ht.engine.Link.release(move link)
+}
+
+fn App.run(mut a: App, rx: std.sync.Receiver<Do>, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.engine.Link, args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Random, ht.os.Win, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    std.sys.Fs.make_dir_all(a.settings.folder) ?? ()
+    // Keeps the port picked on first launch.
+    let _ = ht.settings.save("${a.dir}\\settings.properties", a.settings)
+    let bridge = ht.bridge.Bridge.open(a.dir)
+    a.launched(board, link, args)
+    a.load_blocklist(board, link)
+    let begun = ht.engine.mono_ms()
+    a.next_watch = begun + 5000u64
+    a.next_lists = begun + 20000u64
+    loop {
+        // Requests under way are looked at often, an idle worker rarely.
+        let wait = if a.jobs.is_empty() { 100000000u64 } else { 20000000u64 }
+        match rx.recv_timeout(wait) {
+            .Ok(d) => a.act(board, link, d.clone())
+            .Err(.Timeout) => {}
+            .Err(.Closed) => break
+        }
+        let now = ht.engine.mono_ms()
+        for launch in bridge.poll(now) {
+            a.launched(board, link, launch)
+            put(board, { mut b => b.raise += 1u64 })
+        }
+        a.collect(board, link)
+        if now >= a.next_watch {
+            a.next_watch = now + 30000u64
+            a.scan_watch(link)
+        }
+        if now >= a.next_lists {
+            a.next_lists = now + 3600000u64
+            a.refresh_lists(board, link, false)
+        }
+        if a.notice_until != 0u64 && now >= a.notice_until {
+            a.notice_until = 0u64
+            put(board, { mut b => b.notice = "" })
+        }
+    }
+    bridge.close()
+}
+
+/// Magnet links and .torrent files from the command line or another launch.
+fn App.launched(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.engine.Link, args: Vec<str>) needs { std.sys.Fs, ht.os.Win, std.sys.Clock, std.sys.Stdio } {
+    for arg in args {
+        if ht.util.ascii_lower(arg).starts_with("magnet:") { a.add_magnet(link, arg) }
+        else if ht.util.ascii_lower(arg).ends_with(".torrent") && ht.os.file_info(arg).is_some() { a.add_file(board, link, arg) }
+    }
+}
+
+fn App.add_magnet(a: App, link: ht.engine.Link, magnet: str) {
+    link.send(.AddMagnet { link: magnet.trim().clone(), root: a.settings.folder.clone(), start: a.settings.start_new })
+}
+
+/// Adds a .torrent file; the problem, or "" when it went to the engine.
+fn App.hand_file(a: App, link: ht.engine.Link, path: str) -> str needs { std.sys.Fs, ht.os.Win } {
+    let info = ht.os.file_info(path) ?? return "Could not read $path"
+    if info.size > MAX_TORRENT { return "The torrent file is too large" }
+    let data = std.sys.Fs.read(path) ?? return "Could not read $path"
+    link.send(.AddTorrent { data, root: a.settings.folder.clone(), start: a.settings.start_new })
+    ""
+}
+
+fn App.add_file(a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.engine.Link, path: str) needs { std.sys.Fs, ht.os.Win, std.sys.Clock, std.sys.Stdio } {
+    let why = a.hand_file(link, path)
+    if !why.is_empty() { a.problem(board, why) }
+}
+
+fn App.add_link(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.engine.Link, raw: str) needs { ht.os.Win, std.sys.Clock, std.sys.Stdio } {
+    let text = raw.trim().clone()
+    if ht.util.ascii_lower(text).starts_with("magnet:") { a.add_magnet(link, text) }
+    else if !ht.settings.is_web(text) { a.problem(board, "Only web addresses can be added") }
+    else { a.fetch(text, .Link(0u64)) }
+}
+
+fn App.fetch(mut a: App, url: str, move goal: Goal) needs { ht.os.Win } {
+    let agent = "User-Agent: ${ht.search.USER_AGENT}\r\n"
+    let q = match goal {
+        // A web address can lead to a magnet link, which only we can follow.
+        .Link(_) => ht.os.HttpRequest { url: url.clone(), headers: agent, timeout_ms: 30000i32, redirects: false, max: MAX_TORRENT }
+        .Trackers => ht.os.HttpRequest { url: url.clone(), timeout_ms: 20000i32, max: 524288u64 }
+        .Blocklist => ht.os.HttpRequest { url: url.clone(), timeout_ms: 30000i32, max: 67108864u64 }
+        _ => ht.os.HttpRequest { url: url.clone(), headers: "${agent}Accept: application/json, application/xml, text/html;q=0.9, */*;q=0.8\r\n", timeout_ms: 20000i32, max: 8388608u64 }
+    }
+    a.jobs.push(Job { handle: ht.os.http_begin(q), url: url.clone(), goal: move goal })
+}
+
+fn App.act(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.engine.Link, move d: Do) needs { std.sys.Fs, std.sys.Random, ht.os.Win, std.sys.Clock, std.sys.Stdio } {
+    match move d {
+        .AddFiles(paths) => for p in paths { a.add_file(board, link, p) }
+        .AddLink(text) => a.add_link(board, link, text)
+        .Save(s) => a.save(board, link, s)
+        .Indexers(list) => {
+            if !ht.settings.save_indexers("${a.dir}\\torznab.properties", list) {
+                put(board, { mut b => b.search_status = "Could not save the indexers" })
+                return
+            }
+            // Answers of a running search belong to the old list.
+            a.gen += 1u64
+            put(board, { mut b =>
+                b.sources = ht.search.sources(list)
+                b.indexers = list.clone()
+                b.searching = false
+                b.search_status = "${list.len()} Torznab indexer${if list.len() == 1u64 { "" } else { "s" }} set up"
+            })
+        }
+        .OpenFolder(path) => {
+            std.sys.Fs.make_dir_all(path) ?? ()
+            if ht.os.Win.open_folder(path) == 0i32 { a.problem(board, "Could not open $path") }
+        }
+        .CopyMagnet(text) => a.notice(board, if ht.os.Win.copy_text(text) != 0i32 { "Magnet link copied" } else { "Could not copy the magnet link" })
+        .Stream { url, title } => a.stream(url, title)
+        .Browse(url) => if ht.os.Win.browse(url) == 0i32 { put(board, { mut b => b.search_status = "Could not open browser" }) }
+        .Search { text, category, on } => a.search(board, text, category, on)
+        .Download(hit) => {
+            let to = hit.link()
+            if to.is_empty() {
+                put(board, { mut b => b.search_status = "Fetching magnet link for ${hit.title}..." })
+                a.fetch(hit.info, .Page(hit.clone()))
+            } else { a.found(board, link, hit, to) }
+        }
+        .Log { source, text } => log(source, text)
+    }
+}
+
+fn App.found(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.engine.Link, hit: ht.search.Hit, to: str) needs { ht.os.Win, std.sys.Clock, std.sys.Stdio } {
+    a.add_link(board, link, to)
+    put(board, { mut b => b.search_status = "Added to downloads: ${hit.title}" })
+}
+
+fn App.save(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.engine.Link, s: ht.settings.Settings) needs { std.sys.Fs, ht.os.Win, std.sys.Clock, std.sys.Stdio } {
+    let made = try { std.sys.Fs.make_dir_all(s.folder)?; true } catch { _ => false }
+    if !made {
+        a.problem(board, "Could not create ${s.folder}")
+        return
+    }
+    if !ht.settings.save("${a.dir}\\settings.properties", s) {
+        a.problem(board, "Could not save the settings")
+        return
+    }
+    let lists = s.tracker_list != a.settings.tracker_list || s.ip_filter != a.settings.ip_filter
+    let port = s.port != a.settings.port
+    a.settings = s.clone()
+    link.send(.DefaultRoot(s.folder.clone()))
+    link.send(.Set(options_of(s, a.listed)))
+    put(board, { mut b => b.settings = s.clone() })
+    a.describe_lists(board)
+    if lists { a.refresh_lists(board, link, true) }
+    if port { a.notice(board, "The new port is used after HTorrent restarts") }
+}
+
+// ---- Tracker list and blocklist ----
+
+fn App.describe_lists(a: App, board: std.sync.Shared<std.sync.Mutex<Board>>) {
+    let text = if a.settings.public_trackers { "${extra_of(a.settings, a.listed).len()} extra trackers for public torrents" } else { "" }
+    if a.ranges > 0u64 { text = "$text${if text.is_empty() { "" } else { " · " }}${a.ranges} blocked address ranges" }
+    put(board, { mut b => b.lists = text.clone() })
+}
+
+fn App.load_blocklist(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.engine.Link) needs { std.sys.Fs } {
+    let list = ht.blocklist.Blocklist.empty()
+    if !a.settings.ip_filter.is_empty() {
+        let raw: Vec<u8> = std.sys.Fs.read("${a.dir}\\ipfilter.txt") ?? []
+        if !raw.is_empty() { list = ht.blocklist.parse(std.text.from_utf8_lossy(raw)) }
+    }
+    a.ranges = list.len()
+    link.send(.Block(move list))
+    a.describe_lists(board)
+}
+
+fn stale(file: str, age: u64) -> bool needs { ht.os.Win, std.sys.Clock } {
+    let info = ht.os.file_info(file) ?? return true
+    ht.util.sat_sub(ht.util.now_ms(), info.modified_ms()) > age
+}
+
+/// Fetches the tracker list (daily) and the blocklist (weekly) when due, or now when `force` is set.
+fn App.refresh_lists(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.engine.Link, force: bool) needs { std.sys.Fs, ht.os.Win, std.sys.Clock } {
+    let trackers = "${a.dir}\\tracker-list.txt"
+    if a.settings.tracker_list.is_empty() {
+        std.sys.Fs.remove(trackers) ?? ()
+        if !a.listed.is_empty() {
+            a.listed = []
+            link.send(.Set(options_of(a.settings, a.listed)))
+            a.describe_lists(board)
+        }
+    } else if force || stale(trackers, DAY_MS) { a.fetch(a.settings.tracker_list.clone(), .Trackers) }
+    let block = "${a.dir}\\ipfilter.txt"
+    if a.settings.ip_filter.is_empty() {
+        std.sys.Fs.remove(block) ?? ()
+        if a.ranges > 0u64 { a.load_blocklist(board, link) }
+    } else if force || stale(block, 7u64 * DAY_MS) { a.fetch(a.settings.ip_filter.clone(), .Blocklist) }
+}
+
+fn save_text(file: str, text: str) -> bool needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    ht.util.save_file(file, std.bytes.Bytes.into_vec(move b))
+}
+
+fn App.got_trackers(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.engine.Link, url: str, r: ht.os.HttpReply) -> str needs { std.sys.Fs } {
+    if !r.ok() { return r.problem() }
+    let list = ht.trackers.parse_list(std.text.from_utf8_lossy(r.body))
+    if list.is_empty() { return "No trackers found at $url" }
+    let text = ""
+    for i in 0u64..list.len() { text = if i == 0u64 { list[i].clone() } else { "$text\n${list[i]}" } }
+    if !save_text("${a.dir}\\tracker-list.txt", text) { return "Could not save it" }
+    a.listed = list
+    link.send(.Set(options_of(a.settings, a.listed)))
+    a.describe_lists(board)
+    ""
+}
+
+fn App.got_blocklist(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.engine.Link, r: ht.os.HttpReply) -> str needs { std.sys.Fs } {
+    if r.status != 0u64 && !r.ok() { return "The blocklist address answered HTTP ${r.status}" }
+    if !r.ok() { return if r.error == "The reply is too large" { "The blocklist is too large" } else { r.error.clone() } }
+    let text = ht.blocklist.unpack(r.body) ?? return "The blocklist could not be unpacked"
+    let list = ht.blocklist.parse(text)
+    if list.len() == 0u64 { return "No IP ranges found at that address" }
+    if !save_text("${a.dir}\\ipfilter.txt", list.text()) { return "Could not save it" }
+    a.ranges = list.len()
+    link.send(.Block(move list))
+    a.describe_lists(board)
+    ""
+}
+
+// ---- Watch folder ----
+
+/// Adds .torrent files that appeared in the watch folder since the last look (at most 50 at a time).
+fn App.scan_watch(mut a: App, link: ht.engine.Link) needs { std.sys.Fs, ht.os.Win, std.sys.Clock, std.sys.Stdio } {
+    let folder = ht.settings.clean_folder(a.settings.watch) ?? return
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(folder) ?? return
+    let file = "${a.dir}\\watch-seen.txt"
+    let seen = ht.util.lines(std.sys.Fs.read_text(file) ?? "")
+    let known: Map<str, bool> = Map.new()
+    for line in seen { known.insert(line.clone(), true) }
+    let now = ht.util.now_ms()
+    let added = 0u64
+    for e in entries {
+        if added >= 50u64 { break }
+        if !ht.util.ascii_lower(e.name).ends_with(".torrent") { continue }
+        let path = if folder.ends_with("\\") { "$folder${e.name}" } else { "$folder\\${e.name}" }
+        let info = ht.os.file_info(path) ?? continue
+        let mark = "$path|${info.modified_ms()}"
+        // A file still being written (a browser download) is left for the next look.
+        if info.is_dir || (known.get(mark) ?? false) || ht.util.sat_sub(now, info.modified_ms()) < 3000u64 { continue }
+        let why = a.hand_file(link, path)
+        if !why.is_empty() { log("watch folder ${e.name}", why) }
+        seen.push(mark)
+        added += 1u64
+    }
+    if added == 0u64 { return }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    for i in ht.util.sat_sub(seen.len(), 5000u64)..seen.len() {
+        if seen[i].is_empty() { continue }
+        out.push_str(seen[i])
+        out.push_str("\r\n")
+    }
+    let _ = ht.util.save_file(file, std.bytes.Bytes.into_vec(move out))
+}
+
+// ---- Search ----
+
+fn App.search(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, raw: str, category: ht.search.Category, on: Vec<bool>) needs { ht.os.Win } {
+    let text = raw.trim().clone()
+    if text.is_empty() {
+        put(board, { mut b => b.search_status = HINT })
+        return
+    }
+    a.gen += 1u64
+    a.waiting = []
+    a.failed = []
+    let imdb = ht.search.imdb_id(text)
+    let q = ht.search.Query { text: if imdb.is_empty() { text } else { "" }, imdb, category }
+    let all = std.sync.Shared.with_mutex(board, { mut b => b.sources.clone() })
+    let bad: Vec<str> = []
+    for i in 0u64..all.len() {
+        if i >= on.len() || !on[i] || !all[i].supports(q) { continue }
+        let urls = all[i].urls(q)
+        if urls.is_empty() {
+            bad.push("${all[i].name} (Not a web address)")
+            continue
+        }
+        let first = urls.remove(0u64) ?? continue
+        a.waiting.push(all[i].name.clone())
+        a.fetch(first, .Search { gen: a.gen, source: all[i].clone(), more: urls })
+    }
+    a.failed = bad
+    let names = listing(a.waiting)
+    let none = a.waiting.is_empty()
+    let failed = listing(a.failed)
+    put(board, { mut b =>
+        b.hits = []
+        b.hits_rev += 1u64
+        b.searching = !none
+        b.search_status = if !none { "Searching $names..." }
+            else if !failed.is_empty() { "0 results | failed: $failed" }
+            else { "No ticked source handles this search. Tick more sources, change the category, or search by IMDb id for EZTV." }
+    })
+}
+
+fn listing(names: Vec<str>) -> str {
+    let out = ""
+    for i in 0u64..names.len() { out = if i == 0u64 { names[i].clone() } else { "$out, ${names[i]}" } }
+    out
+}
+
+/// One source answered (or failed); shows what is here so far.
+fn App.answered(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, name: str, hits: Vec<ht.search.Hit>, why: str) {
+    for i in 0u64..a.waiting.len() {
+        if a.waiting[i] == name {
+            ht.util.drop_at(mut a.waiting, i)
+            break
+        }
+    }
+    if !why.is_empty() { a.failed.push("$name ($why)") }
+    let waiting = listing(a.waiting)
+    let failed = listing(a.failed)
+    put(board, { mut b =>
+        for h in hits { b.hits.push(h.clone()) }
+        b.hits_rev += 1u64
+        b.searching = !waiting.is_empty()
+        b.search_status = "${b.hits.len()} results${if waiting.is_empty() { "" } else { " | waiting for $waiting" }}${if failed.is_empty() { "" } else { " | failed: $failed" }}"
+    })
+}
+
+// ---- Finished requests ----
+
+fn App.collect(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.engine.Link) needs { std.sys.Fs, ht.os.Win, std.sys.Clock, std.sys.Stdio } {
+    let i = 0u64
+    while i < a.jobs.len() {
+        let r = match ht.os.http_poll(a.jobs[i].handle) {
+            .Some(r) => r
+            .None => {
+                i += 1u64
+                continue
+            }
+        }
+        let job = a.jobs.remove(i) ?? break
+        let Job { url, goal, .. } = move job
+        match move goal {
+            .Link(hops) => a.got_link(board, link, url, hops, r)
+            .Trackers => {
+                let why = a.got_trackers(board, link, url, r)
+                if !why.is_empty() {
+                    log("tracker list", why)
+                    a.notice(board, "Could not fetch the tracker list: $why")
+                }
+            }
+            .Blocklist => {
+                let why = a.got_blocklist(board, link, r)
+                if !why.is_empty() {
+                    log("blocklist", why)
+                    a.notice(board, "Could not fetch the IP blocklist: $why")
+                }
+            }
+            .Search { gen, source, more } => {
+                if gen != a.gen { continue }
+                if !r.ok() {
+                    // The next mirror, if the source has one.
+                    if !more.is_empty() {
+                        let next = more.remove(0u64) ?? continue
+                        a.fetch(next, .Search { gen, source, more })
+                        continue
+                    }
+                    a.answered(board, source.name, [], if r.status == 0u64 { r.error.clone() } else { "HTTP ${r.status} from ${ht.settings.host_of(url)}" })
+                    continue
+                }
+                let (hits, why) = source.read(std.text.from_utf8_lossy(r.body))
+                a.answered(board, source.name, hits, why)
+            }
+            .Page(hit) => {
+                let to = if r.ok() { ht.search.page_magnet(std.text.from_utf8_lossy(r.body)) } else { "" }
+                if to.is_empty() {
+                    let why = if r.ok() { "none listed" } else { r.problem() }
+                    put(board, { mut b => b.search_status = "Could not get a magnet link for ${hit.title}: $why" })
+                } else { a.found(board, link, hit, to) }
+            }
+        }
+    }
+}
+
+fn App.got_link(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.engine.Link, url: str, hops: u64, r: ht.os.HttpReply) needs { ht.os.Win, std.sys.Clock, std.sys.Stdio } {
+    if r.status >= 300u64 && r.status < 400u64 && !r.location.is_empty() {
+        if ht.util.ascii_lower(r.location).starts_with("magnet:") {
+            a.add_magnet(link, r.location)
+            return
+        }
+        let next = ht.local.join_url(url, r.location)
+        if hops >= 5u64 { a.problem(board, "The torrent link redirected too many times") }
+        else if !ht.settings.is_web(next) { a.problem(board, "Only web addresses can be added") }
+        else { a.fetch(next, .Link(hops + 1u64)) }
+        return
+    }
+    if r.status == 0u64 { a.problem(board, if r.error == "The reply is too large" { "The torrent file is too large" } else { r.error }) }
+    else if !r.ok() { a.problem(board, "The torrent link answered HTTP ${r.status}") }
+    else if r.body.is_empty() || r.body[0] != 'd' { a.problem(board, "That link isn't a .torrent file") }
+    else { link.send(.AddTorrent { data: r.body.clone(), root: a.settings.folder.clone(), start: a.settings.start_new }) }
+}
+
+// ---- The player ----
+
+/// HTorrentPlayer.exe in player\ (installed) or player-out\ (built from source), beside this program or in a folder above.
+pub fn find_player(exe: str) -> str needs { ht.os.Win } {
+    let dir = exe.clone()
+    for _ in 0u64..8u64 {
+        let cut = dir.rfind("\\") ?? break
+        dir = dir[0u64..cut].clone()
+        for sub in ["player", "player-out"] {
+            let path = "$dir\\$sub\\HTorrentPlayer.exe"
+            if ht.os.file_info(path).is_some() { return path }
+        }
+    }
+    ""
+}
+
+fn App.stream(mut a: App, url: str, title: str) needs { ht.os.Win } {
+    if a.player.is_empty() { a.player = find_player(a.exe) }
+    // Windows argument quoting cannot carry quotes or trailing backslashes safely.
+    let clean = title.replace("\"", "").replace("\\", "")
+    if a.player.is_empty() || ht.os.Win.player_start("\"${a.player}\" --title \"$clean\" \"$url\"", url) == 0i32 { let _ = ht.os.Win.browse(url) }
+}

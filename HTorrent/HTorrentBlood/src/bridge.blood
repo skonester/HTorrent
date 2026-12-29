@@ -1,0 +1,173 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0.
+/// One HTorrent at a time: a second launch hands its magnet links and .torrent files to the running one. The files and
+/// messages are the ones the Java app used.
+namespace ht.bridge
+
+struct Caller {
+    fd: i32
+    since: u64
+    got: std.bytes.Bytes
+}
+
+/// The running instance's side.
+pub struct Bridge {
+    dir: str
+    listener: i32
+    token: str
+    callers: Vec<Caller>
+}
+
+pub enum Claim {
+    /// This process is the one that runs.
+    Ours
+    /// Another HTorrent runs.
+    Taken
+    Failed
+}
+
+/// Claims the session for this process until it ends.
+pub fn claim(dir: str) -> Claim needs { std.sys.Fs, ht.os.Win } {
+    std.sys.Fs.make_dir_all(dir) ?? return .Failed
+    match ht.os.Win.lock_file("$dir\\instance.lock") {
+        1i32 => .Ours
+        0i32 => .Taken
+        _ => .Failed
+    }
+}
+
+pub fn Bridge.open(dir: str) -> Bridge needs { std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let (listener, port) = ht.net.listen(ht.util.Addr.v4(0x7f000001u32, 0u16), false)
+    let token = ht.settings.uuid()
+    let text = "$port\n$token\n"
+    let bytes = std.bytes.Bytes.with_capacity(64u64)
+    bytes.push_str(text)
+    let _ = ht.util.save_file("$dir\\instance.info", std.bytes.Bytes.into_vec(move bytes))
+    Bridge { dir: dir.clone(), listener, token, callers: [] }
+}
+
+pub fn Bridge.close(mut b: Bridge) needs { std.sys.Fs, std.sys.Net } {
+    for c in b.callers { ht.net.close(c.fd) }
+    b.callers = []
+    ht.net.close(b.listener)
+    b.listener = -1i32
+    std.sys.Fs.remove("${b.dir}\\instance.info") ?? ()
+}
+
+/// The arguments of launches that arrived since the last call. An empty list only wants the window in front.
+pub fn Bridge.poll(mut b: Bridge, now: u64) -> Vec<Vec<str>> needs { std.sys.Net } {
+    let out: Vec<Vec<str>> = []
+    while b.callers.len() < 8u64 {
+        let fd = ht.net.accept(b.listener)
+        if fd < 0i32 { break }
+        b.callers.push(Caller { fd, since: now, got: std.bytes.Bytes.with_capacity(256u64) })
+    }
+    let i = 0u64
+    while i < b.callers.len() {
+        let alive = ht.net.fill(b.callers[i].fd, mut b.callers[i].got, 65536u64)
+        let done = false
+        match read_launch(b.callers[i].got, b.token) {
+            .Wait => done = !alive || ht.util.sat_sub(now, b.callers[i].since) > 2000u64 || b.callers[i].got.len() > 1200000u64
+            .No => {
+                answer(b.callers[i].fd, 0u8)
+                done = true
+            }
+            .Args(args) => {
+                answer(b.callers[i].fd, 1u8)
+                out.push(args.clone())
+                done = true
+            }
+        }
+        if done {
+            ht.net.close(b.callers[i].fd)
+            ht.util.drop_at(mut b.callers, i)
+        } else { i += 1u64 }
+    }
+    out
+}
+
+fn answer(fd: i32, yes: u8) needs { std.sys.Net } {
+    let b = std.bytes.Bytes.with_capacity(1u64)
+    b.push_byte(yes)
+    let _ = ht.net.flush(fd, mut b)
+}
+
+pub enum Launch {
+    Wait
+    No
+    Args(Vec<str>)
+}
+
+/// Text with a 16-bit length in front, as Java's `writeUTF`; `.None` until all of it is here.
+fn text_at(b: [u8], mut at: u64) -> Option<str> {
+    if at + 2u64 > b.len() { return .None }
+    let n = ht.util.read_u16_be(b, at).to_u64()
+    if at + 2u64 + n > b.len() { return .None }
+    let t = std.text.from_utf8_lossy(b[(at + 2u64)..(at + 2u64 + n)])
+    at += 2u64 + n
+    .Some(t)
+}
+
+pub fn read_launch(got: std.bytes.Bytes, token: str) -> Launch {
+    let b: [u8] = got
+    let at = 0u64
+    let given = text_at(b, mut at) ?? return .Wait
+    if given != token { return .No }
+    if at + 4u64 > b.len() { return .Wait }
+    let count = ht.util.read_u32_be(b, at).to_u64()
+    at += 4u64
+    if count > 16u64 { return .No }
+    let args: Vec<str> = []
+    while args.len() < count { args.push(text_at(b, mut at) ?? return .Wait) }
+    .Args(args)
+}
+
+fn push_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_u16_be(text.len().to_u16())
+    out.push_str(text)
+}
+
+/// Hands `args` to the running HTorrent; false when it did not take them within two seconds.
+pub fn forward(dir: str, args: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    if args.len() > 16u64 { return false }
+    for _ in 0u64..20u64 {
+        if try_forward(dir, args) { return true }
+        std.tasks.sleep(std.time.millis(100i64)) ?? ()
+    }
+    false
+}
+
+fn try_forward(dir: str, args: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let info = std.sys.Fs.read_text("$dir\\instance.info") ?? return false
+    let lines = ht.util.lines(info)
+    if lines.len() < 2u64 { return false }
+    let port = std.num.parse_u64(lines[0]) ?? return false
+    if port == 0u64 || port > 65535u64 { return false }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    push_text(mut out, lines[1])
+    out.push_u32_be(args.len().to_u32())
+    for a in args {
+        if a.len() > 65535u64 { return false }
+        push_text(mut out, a)
+    }
+    let started: Option<std.os.TcpConnectStart> = try { .Some(std.sys.Net.connect_start(ht.util.Addr.v4(0x7f000001u32, port.to_u16()).to_socket())?) } catch { _ => .None }
+    let .Some(s) = move started else { return false }
+    let fd = match move s {
+        .Connected { fd } => std.os.into_raw(move fd)
+        .InProgress { fd } => std.os.into_raw(move fd)
+    }
+    let reply = std.bytes.Bytes.with_capacity(8u64)
+    let sent = false
+    for _ in 0u64..100u64 {
+        std.tasks.sleep(std.time.millis(15i64)) ?? ()
+        if !sent {
+            // Until the connection is up, sending fails; a refused one just runs out of tries.
+            let _ = ht.net.flush(fd, mut out)
+            sent = out.is_empty()
+            continue
+        }
+        let alive = ht.net.fill(fd, mut reply, 16u64)
+        if !reply.is_empty() || !alive { break }
+    }
+    ht.net.close(fd)
+    !reply.is_empty() && reply.byte(0u64) == 1u8
+}

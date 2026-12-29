@@ -1,0 +1,23 @@
+/// HTorrent for Windows, in Blood. `win/os_win.c` is the only C: it covers what Blood's std has no API for.
+Package {
+    name: "ht"
+    version: "2.0.0"
+    src: "src"
+    entry: "ht.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+        Dep { name: "zip", source: .Blood },
+    ]
+    windows: Windows { icon: "icon/HTorrent.ico", product: "HTorrent", description: "HTorrent", company: "Skonester", copyright: "Copyright (C) 2026 Skonester. GPL-3.0." }
+    ffi: Ffi {
+        symbols: ["ht_*"]
+        windows: Link {
+            c_sources: ["win/os_win.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-Wall", "-Wextra"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+            libs: ["winhttp", "ws2_32", "shell32", "user32", "advapi32", "ole32", "uuid", "iphlpapi"]
+        }
+    }
+}
