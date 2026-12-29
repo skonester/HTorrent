@@ -26,6 +26,7 @@ Every [release](https://github.com/skonester/HTorrent/releases/latest) has these
 - It can also register HTorrent as an available handler for `.torrent` files and magnet links. Windows keeps your current defaults; to open those links in HTorrent, choose it in **Default apps**.
 - Torrents opened from Explorer or the browser go to the running HTorrent window.
 - To remove HTorrent, use **Settings → Apps**.
+- A new native version of the Windows app, written in [Blood](https://blood-lang.org), needs no Java and starts faster. It isn't in the releases yet, but you can [build it yourself](#windows-app-native). It has the same windows and keeps your torrents and settings.
 
 **Android:** open the APK on your phone, and allow installs from that app when Android asks.
 - It is a debug build, and it includes the torrent engine.
@@ -69,7 +70,7 @@ Every [release](https://github.com/skonester/HTorrent/releases/latest) has these
 
 ### Peers and sharing
 
-- **Finding peers:** trackers, DHT and local network discovery. UPnP forwards the incoming port on your router.
+- **Finding peers:** trackers, DHT, peer exchange and local network discovery, over IPv4 and IPv6. UPnP forwards the incoming port on your router.
 - **Extra trackers:** public torrents also ask a few well-known public trackers, plus an optional tracker list that is refreshed daily. Private torrents only use their own trackers.
 - **Seeding limits:** stop sharing a finished torrent at an upload ratio or after a number of minutes. If you start it again yourself, it keeps seeding until you pause it.
 - **IP blocklist:** give the address of a blocklist and peers in it are never connected. eMule, P2P, CIDR and plain-address lists work, as plain text, gzip or zip. The list is refreshed weekly.
@@ -168,9 +169,21 @@ Android limits what apps can do in the background. See [android/README.md](andro
 
 ## Building from source
 
-### Windows app
+### Windows app (native)
 
-You need [JDK 21](https://adoptium.net/), the [.NET 10 SDK](https://dotnet.microsoft.com/download) and [NSIS 3](https://nsis.sourceforge.io/), with `makensis` on your `PATH`. From `HTorrent/HTorrentCompose`:
+This is the new version, in `HTorrent/HTorrentBlood`. You need [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), the [.NET 10 SDK](https://dotnet.microsoft.com/download) for HTorrentPlayer, and [NSIS 3](https://nsis.sourceforge.io/) with `makensis` on your `PATH`. The script looks for Blood in `%LOCALAPPDATA%\Programs\Blood`; if yours is elsewhere, set the `BLOOD` environment variable to the path of `blood.exe`. From the repository root:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File HTorrent/HTorrentBlood/build.ps1
+```
+
+This makes the app in `HTorrent/HTorrentBlood/build/dist/HTorrent` and the installer `HTorrent/HTorrentBlood/build/installer/HTorrent-Blood-Setup-<version>.exe`. The installer replaces the Kotlin version if you have it.
+
+To run the tests, run `blood test` in `HTorrent/HTorrentBlood`.
+
+### Windows app (Kotlin)
+
+This is the version in the releases. You need [JDK 21](https://adoptium.net/), the [.NET 10 SDK](https://dotnet.microsoft.com/download) and [NSIS 3](https://nsis.sourceforge.io/), with `makensis` on your `PATH`. From `HTorrent/HTorrentCompose`:
 
 ```powershell
 ./gradlew.bat test              # run the tests
@@ -207,11 +220,12 @@ python3 scripts/build-extension.py   # build/extension-chrome and build/HTorrent
 
 | Path | Contents |
 | --- | --- |
-| `HTorrent/HTorrentCompose/src/main/kotlin` | The Windows app: Compose Desktop UI (`Main.kt`, `SearchWindow.kt`, `SettingsDialog.kt`) and the bridge to the engine (`TorrentEngine.kt`, `StreamPlayer.kt`) |
-| `.../com/htorrent/engine` | The Windows app's torrent engine: peers, DHT, trackers, UPnP, the IP blocklist, storage, resume, and the local HTTP API that serves streams |
-| `.../com/htorrent/search` | Torrent site search |
+| `HTorrent/HTorrentBlood` | The native Windows app: windows (`gui.blood`), torrent engine (`engine.blood`, `peers.blood`, `dht.blood`), search, and the browser extension's native messaging host. It shares HTorrentPlayer and the installer script with the Kotlin version. |
+| `HTorrent/HTorrentCompose/src/main/kotlin` | The Kotlin Windows app: Compose Desktop UI (`Main.kt`, `SearchWindow.kt`, `SettingsDialog.kt`) and the bridge to the engine (`TorrentEngine.kt`, `StreamPlayer.kt`) |
+| `.../com/htorrent/engine` | The Kotlin app's torrent engine: peers, DHT, trackers, UPnP, the IP blocklist, storage, resume, and the local HTTP API that serves streams |
+| `.../com/htorrent/search` | The Kotlin app's torrent site search |
 | `HTorrent/HTorrentCompose/player` | HTorrentPlayer, an F# app using [InfiniFrame](https://github.com/InfiniLore/InfiniFrame) (WebView2) |
-| `HTorrent/HTorrentCompose/launcher` | The small native `HTorrent.exe` that starts the Java app. It is also the browser extension's native messaging host. |
+| `HTorrent/HTorrentCompose/launcher` | The small native `HTorrent.exe` that starts the Kotlin app. It is also the browser extension's native messaging host. |
 | `HTorrent/HTorrentCompose/installer` | The NSIS installer script |
 | `android` | The Android app (see [android/README.md](android/README.md)) |
 | `native` | The libtorrent wrapper the Android app uses |
@@ -220,7 +234,7 @@ python3 scripts/build-extension.py   # build/extension-chrome and build/HTorrent
 
 ### Releases
 
-The *Build and release* workflow (`.github/workflows/release.yml`) builds and tests all three parts on GitHub Actions.
+The *Build and release* workflow (`.github/workflows/release.yml`) builds and tests all three parts on GitHub Actions. For Windows, it builds the Kotlin version.
 
 - **Pushes to `main`:** a build starts when a push changes `VERSION`, app sources, build scripts or workflows. Once every build succeeds, the workflow publishes the installer, the APK, the extension ZIP and `SHA256SUMS.txt` to the `v<version>` release. If that release already exists, its files are replaced and its tag moves to the new commit.
 - **Version tags:** pushing a `v<version>` tag does the same. A tag that doesn't match `VERSION` fails before anything is built.
@@ -231,7 +245,8 @@ To release a new version, change `VERSION`. Gradle (for both apps) and the exten
 - `extension/manifest.json`
 - the window title in `Main.kt`
 - the version fields in `launcher/HTorrent.Launcher.csproj`, `player/HTorrentPlayer.fsproj` and `player/app.manifest`
-- the Windows engine's peer ID (`engine/Session.kt`) and tracker User-Agent (`engine/Trackers.kt`)
+- the Kotlin engine's peer ID (`engine/Session.kt`) and tracker User-Agent (`engine/Trackers.kt`)
+- in `HTorrent/HTorrentBlood`: `package.blood`, `VERSION` in `src/util.blood`, `TITLE` in `src/main.blood`, the peer ID in `src/engine.blood`, and the client names in `src/dht.blood` and `src/wire.blood`
 
 ## License
 
@@ -261,7 +276,9 @@ HTorrent includes code and artwork adapted from these projects, used under their
 
 | Project | Authors | License | Used for | Notice |
 | --- | --- | --- | --- | --- |
-| [rqbit](https://github.com/ikatson/rqbit) | Igor Katson | Apache-2.0 | The Windows app's torrent engine, adapted to Kotlin | `HTorrent/HTorrentCompose/RQBIT-NOTICE.md` |
+| [rqbit](https://github.com/ikatson/rqbit) | Igor Katson | Apache-2.0 | The Kotlin Windows app's torrent engine, and parts of the native one that follow it | `HTorrent/HTorrentCompose/RQBIT-NOTICE.md` |
+| [bloodtorrent](https://github.com/Illyism/bloodtorrent) | Ilias Ism | MIT | The native Windows app's torrent engine | `HTorrent/HTorrentBlood/BLOODTORRENT-NOTICE.md` |
+| [Blood](https://github.com/anomalyco/blood) | Anomaly | MIT | The native Windows app's language, standard library and window toolkit | `HTorrent/HTorrentBlood/licenses/Blood-LICENSE.txt` |
 | [TorrentSearch-Kotlin](https://github.com/DrewCarlson/TorrentSearch-Kotlin) | Andrew Carlson | MIT | Torrent site search | `HTorrent/HTorrentCompose/TORRENTSEARCH-NOTICE.md` |
 | [Nexonic Download Manager](https://github.com/Shahrukhalid/nexonic-download-manager) | Shahrukh Khalid | MIT | The Android app and the browser extension, rebranded | `extension/LICENSE-Nexonic.txt`, and `MIT-Nexonic.txt` in the Android app |
 | [Dlora](https://github.com/Amitk2108/dlora) | Amit Kumar and the Dlora contributors | GPL-3.0 | Android torrent features (feeds, watch folder, IP blocklist, Internet Archive and Torznab search, torrent details) and their Windows counterparts | `android/DLORA-NOTICE.md` |
@@ -272,4 +289,4 @@ HTorrent includes code and artwork adapted from these projects, used under their
 | [libtorrent](https://github.com/arvidn/libtorrent) | Arvid Norberg and contributors | BSD-3-Clause | The Android app's torrent engine | `Torrent-engine-NOTICES.txt` in the Android app |
 | youtubedl-android, yt-dlp, FFmpeg, CPython | Their authors | GPL-3.0 and others | The Android app's video engine | [Third-party source code](#third-party-source-code) |
 
-The Windows app's license texts are in `HTorrent/HTorrentCompose/licenses` and are installed with the app.
+The Windows app's license texts are in `HTorrent/HTorrentCompose/licenses` and `HTorrent/HTorrentBlood/licenses`, and are installed with the app.
