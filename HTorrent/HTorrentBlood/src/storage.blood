@@ -167,6 +167,14 @@ pub fn run_worker(rx: std.sync.Receiver<Job>, tx: std.sync.Sink<Done>, waker: st
     }
 }
 
+/// None of the torrent's files exist yet.
+pub fn nothing_there(root: str, m: ht.metainfo.Metainfo) -> bool needs { std.sys.Fs } {
+    for i in 0u64..m.files.len() {
+        if m.files[i].size > 0u64 && !m.files[i].padding && (std.sys.Fs.exists(full_path(root, m.files[i].path)) ?? true) { return false }
+    }
+    true
+}
+
 /// Files without any bytes have no piece to create them.
 pub fn create_empty_files(root: str, m: ht.metainfo.Metainfo) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(root)?

@@ -9,6 +9,7 @@
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <iphlpapi.h>
+#include <dxgi1_6.h>
 #include <io.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -655,3 +656,86 @@ int32_t ht_lsd_open(uint64_t s, int32_t v6) {
     return each_card((SOCKET)s, v6, 6771, NULL, 0) > 0;
 }
 void ht_lsd_send(uint64_t s, int32_t v6, const uint8_t *data, size_t n) { each_card((SOCKET)s, v6, 6771, (const char *)data, (int)n); }
+
+/* ---- The graphics card the windows are drawn on. ----
+ * Blood's ui library takes the card that uses least power. In a PC with two cards that can be one no screen is connected to;
+ * every picture is then copied to the other card, and the first one took three seconds to appear. Its call to
+ * CreateDXGIFactory2 lands here. It gets a thin wrapper around Windows' factory that offers the cards with a screen first.
+ * Only the functions the library uses (Blood 0.0.26) are passed on; Windows itself never sees the wrapper. */
+
+typedef struct { const IDXGIFactory6Vtbl *v; IDXGIFactory6 *real; volatile LONG refs; } cards;
+
+static IDXGIFactory6 *real_factory(IDXGIFactory6 *f) { return ((cards *)f)->real; }
+
+static HRESULT STDMETHODCALLTYPE cards_query(IDXGIFactory6 *f, REFIID iid, void **out) {
+    return real_factory(f)->lpVtbl->QueryInterface(real_factory(f), iid, out);
+}
+static ULONG STDMETHODCALLTYPE cards_add(IDXGIFactory6 *f) { return (ULONG)InterlockedIncrement(&((cards *)f)->refs); }
+static ULONG STDMETHODCALLTYPE cards_release(IDXGIFactory6 *f) {
+    LONG left = InterlockedDecrement(&((cards *)f)->refs);
+    if (!left) { real_factory(f)->lpVtbl->Release(real_factory(f)); free(f); }
+    return (ULONG)left;
+}
+static HRESULT STDMETHODCALLTYPE cards_software(IDXGIFactory6 *f, REFIID iid, void **out) {
+    return real_factory(f)->lpVtbl->EnumWarpAdapter(real_factory(f), iid, out);
+}
+static HRESULT STDMETHODCALLTYPE cards_for_window(IDXGIFactory6 *f, IUnknown *queue, HWND w, const DXGI_SWAP_CHAIN_DESC1 *d,
+                                                  const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *full, IDXGIOutput *only, IDXGISwapChain1 **out) {
+    return real_factory(f)->lpVtbl->CreateSwapChainForHwnd(real_factory(f), queue, w, d, full, only, out);
+}
+static HRESULT STDMETHODCALLTYPE cards_for_composition(IDXGIFactory6 *f, IUnknown *queue, const DXGI_SWAP_CHAIN_DESC1 *d,
+                                                       IDXGIOutput *only, IDXGISwapChain1 **out) {
+    return real_factory(f)->lpVtbl->CreateSwapChainForComposition(real_factory(f), queue, d, only, out);
+}
+static HRESULT STDMETHODCALLTYPE cards_list(IDXGIFactory6 *f, UINT index, DXGI_GPU_PREFERENCE prefer, REFIID iid, void **out) {
+    IDXGIFactory6 *real = real_factory(f);
+    UINT seen = 0;
+    for (int with_screen = 1; with_screen >= 0; with_screen--) {
+        for (UINT i = 0; i < 16; i++) {
+            IDXGIAdapter1 *card = NULL;
+            if (FAILED(real->lpVtbl->EnumAdapterByGpuPreference(real, i, prefer, &IID_IDXGIAdapter1, (void **)&card)) || !card) break;
+            IDXGIOutput *screen = NULL;
+            int has = SUCCEEDED(card->lpVtbl->EnumOutputs(card, 0, &screen)) && screen;
+            if (screen) screen->lpVtbl->Release(screen);
+            int wanted = has == with_screen && seen++ == index;
+            HRESULT hr = wanted ? card->lpVtbl->QueryInterface(card, iid, out) : S_OK;
+            card->lpVtbl->Release(card);
+            if (wanted) return hr;
+        }
+    }
+    *out = NULL;
+    return DXGI_ERROR_NOT_FOUND;
+}
+
+static HRESULT STDMETHODCALLTYPE cards_unused(void) { return E_NOTIMPL; }
+
+HRESULT WINAPI CreateDXGIFactory2(UINT flags, REFIID iid, void **out) {
+    typedef HRESULT (WINAPI *create_fn)(UINT, REFIID, void **);
+    static IDXGIFactory6Vtbl table;
+    static volatile LONG filled;
+    HMODULE dll = LoadLibraryExW(L"dxgi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    create_fn create = dll ? (create_fn)(void *)GetProcAddress(dll, "CreateDXGIFactory2") : NULL;
+    if (!create) return E_NOINTERFACE;
+    HRESULT hr = create(flags, iid, out);
+    if (FAILED(hr) || !*out || !IsEqualGUID(iid, &IID_IDXGIFactory6)) return hr;
+    if (!filled) {
+        /* The library makes its factory under a lock, so nobody reads the table while it fills. */
+        void **slot = (void **)&table;
+        for (size_t i = 0; i < sizeof table / sizeof(void *); i++) slot[i] = (void *)cards_unused;
+        table.QueryInterface = cards_query;
+        table.AddRef = cards_add;
+        table.Release = cards_release;
+        table.EnumWarpAdapter = cards_software;
+        table.CreateSwapChainForHwnd = cards_for_window;
+        table.CreateSwapChainForComposition = cards_for_composition;
+        table.EnumAdapterByGpuPreference = cards_list;
+        InterlockedExchange(&filled, 1);
+    }
+    cards *c = malloc(sizeof *c);
+    if (!c) return hr;
+    c->v = &table;
+    c->real = *out;
+    c->refs = 1;
+    *out = c;
+    return hr;
+}

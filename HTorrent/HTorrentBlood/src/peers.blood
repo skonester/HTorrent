@@ -1,20 +1,62 @@
-// Copyright (C) 2026 Skonester. Licensed under GPL-3.0. The one-loop design follows bloodtorrent's engine.blood
-// (https://github.com/Illyism/bloodtorrent, Copyright (c) 2026 Ilias Ism, MIT; see BLOODTORRENT-NOTICE.md). The behaviour
-// follows HTorrent's Kotlin PeerConnection.kt, adapted from rqbit (Copyright 2021 Igor Katson, Apache-2.0; see RQBIT-NOTICE.md).
-/// The engine's connections to peers.
+// Adapted from bloodtorrent's engine.blood (https://github.com/Illyism/bloodtorrent).
+// Copyright (c) 2026 Ilias Ism. MIT License; see BLOODTORRENT-NOTICE.md and licenses/bloodtorrent-LICENSE.txt.
+// Modified for HTorrent by Skonester on 2026-12-28: IPv6 peers, chosen files, speed limits, the blocklist, uploads in turn,
+// news of finished pieces, sending peer exchange, and Windows sockets. HTorrent as a whole is licensed under GPL-3.0.
+/// The engine's connections to peers: dialling, messages, and which block to ask whom for.
 namespace ht.engine
 
 const MAX_FRAME: u64 = 1048608u64
 const BLOCK: u64 = 16384u64
+const BLOCK_LEN: u32 = 16384u32
 /// Pieces a peer may claim before the metadata tells how many there are.
 const MAX_PIECES: u64 = 8000000u64
+
+const CONNECT_TIMEOUT_MS: u64 = 3000u64
+const HANDSHAKE_TIMEOUT_MS: u64 = 10000u64
+/// How long a peer that owes us blocks may stay silent.
+const READ_TIMEOUT_MS: u64 = 10000u64
+const REQUEST_WINDOW: u64 = 128u64
+const STREAM_WINDOW: u64 = 256u64
+const MAX_PEERS_PER_TORRENT: u64 = 80u64
+const MAX_PEERS_TOTAL: u64 = 250u64
 
 @derive(Copy)
 struct Req {
     piece: u32
     begin: u32
     len: u32
-    at: u64
+}
+
+/// A piece being put together from 16 KiB blocks.
+struct InFlightPiece {
+    piece: u32
+    piece_len: u32
+    num_blocks: u32
+    /// One entry a block: 0 free, 1 requested, 2 here.
+    block_state: Vec<u8>
+    block_req_ms: Vec<u64>
+    /// Extra copies asked for because a block was overdue.
+    block_hedges: Vec<u8>
+    next_block: u32
+    missing_blocks: u32
+    buf: std.bytes.Bytes
+    /// Peers that sent blocks of it.
+    contributors: Vec<u64>
+    /// The peer that claimed it; 0 when anyone may help.
+    owner_peer: u64
+    verifying: bool
+    active: bool
+}
+
+/// A magnet link's metadata, put together from every peer that has it.
+struct MetaDownload {
+    size: u64
+    /// Only this peer's answers count (after a bad copy from several peers); 0 for everyone's.
+    owner: u64
+    got: Vec<bool>
+    got_count: u64
+    data: std.bytes.Bytes
+    contributors: Vec<u64>
 }
 
 struct Peer {
@@ -35,24 +77,30 @@ struct Peer {
     interested: bool
     meta_id: u8
     pex_id: u8
+    meta_size: u64
+    /// When it was last asked for metadata; 0 for never.
+    meta_at: u64
     reqq: u64
     have: Vec<u8>
     have_all: bool
-    reqs: Vec<Req>
+    /// Pieces it has but refused to send.
+    refused: Vec<u32>
+    in_flight_reqs: Vec<Req>
+    req_head: u64
+    /// The piece it claimed, or -1.
+    owned_piece: i64
     /// Blocks it asked for that we haven't sent yet.
     wants: Vec<Req>
-    meta_buf: Vec<u8>
-    meta_got: Vec<bool>
-    meta_asked: Vec<(u32, u64)>
     inbox: std.bytes.Bytes
     outbox: std.bytes.Bytes
     want_write: bool
-    /// The torrent's `rev` when it last had nothing we need.
-    idle_rev: u64
-    window: u64
     win_bytes: u64
+    win_start: u64
+    est_bps: u64
     since: u64
     heard: u64
+    /// When it last sent a block, or was first asked for one after a pause.
+    fed: u64
     spoke: u64
     pexed: u64
 }
@@ -62,9 +110,9 @@ fn Peer.token(p: Peer, slot: u64) -> u64 { PEERS | ((p.id & 0xffffffffu64) << 16
 priv fn new_peer(id: u64, torrent: u64, fd: i32, addr: ht.util.Addr, source: u8, connecting: bool, now: u64) -> Peer {
     Peer {
         alive: true, id, torrent, fd, addr, source, connecting, shaken: false, extended: false, fast: false, told: false, choking: true,
-        interested: false, meta_id: 0u8, pex_id: 0u8, reqq: 250u64, have: [], have_all: false, reqs: [], wants: [], meta_buf: [],
-        meta_got: [], meta_asked: [], inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), want_write: false, idle_rev: 0u64,
-        window: 32u64, win_bytes: 0u64, since: now, heard: now, spoke: now, pexed: now,
+        interested: false, meta_id: 0u8, pex_id: 0u8, meta_size: 0u64, meta_at: 0u64, reqq: 250u64, have: [], have_all: false, refused: [],
+        in_flight_reqs: [], req_head: 0u64, owned_piece: -1i64, wants: [], inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(),
+        want_write: false, win_bytes: 0u64, win_start: now, est_bps: 0u64, since: now, heard: now, fed: now, spoke: now, pexed: now,
     }
 }
 
@@ -92,6 +140,52 @@ fn Engine.connect(mut e: Engine, i: u64, a: ht.util.Addr, source: u8, now: u64) 
     true
 }
 
+/// How many peers a torrent may hold. Several running torrents share the total, and a finished one needs fewer.
+fn Engine.peer_limit(e: Engine, i: u64) -> u64 {
+    let running = 0u64
+    for k in 0u64..e.torrents.len() { if e.torrents[k].running { running += 1u64 } }
+    let share = std.num.max(MAX_PEERS_TOTAL / std.num.max(running, 1u64), 10u64)
+    let most = if e.torrents[i].finished() && e.torrents[i].urgent.is_empty() { 30u64 } else { MAX_PEERS_PER_TORRENT }
+    std.num.min(share, most)
+}
+
+/// Connects to known peers until the torrent has its share: new ones first, then those tried longest ago.
+fn Engine.dial(mut e: Engine, i: u64, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let uid = e.torrents[i].uid
+    // The limit is checked before a peer counts as tried, so waiting ones get their turn as dead sockets time out.
+    let limit = e.peer_limit(i)
+    let active = 0u64
+    let total = 0u64
+    for s in 0u64..e.peers.len() {
+        if !e.peers[s].alive { continue }
+        total += 1u64
+        if e.peers[s].torrent == uid { active += 1u64 }
+    }
+    let done = e.torrents[i].finished() && e.torrents[i].urgent.is_empty()
+    while active < limit && total < MAX_PEERS_TOTAL {
+        let best: Option<u64> = .None
+        for k in 0u64..e.torrents[i].known.len() {
+            let tried = e.torrents[i].known[k].tried
+            if tried != 0u64 && now < tried + 60000u64 { continue }
+            if done && e.torrents[i].known[k].seed { continue }
+            if best is .Some(b) { if e.torrents[i].known[b].tried <= tried { continue } }
+            best = .Some(k)
+            if tried == 0u64 { break }
+        }
+        let .Some(k) = best else { return }
+        e.torrents[i].known[k].tried = now
+        let a = e.torrents[i].known[k].addr
+        let source = e.torrents[i].known[k].source
+        let connected = false
+        for s in 0u64..e.peers.len() { if e.peers[s].alive && e.peers[s].torrent == uid && e.peers[s].addr == a { connected = true } }
+        if connected || e.block.blocks(a) { continue }
+        if e.connect(i, a, source, now) {
+            active += 1u64
+            total += 1u64
+        }
+    }
+}
+
 fn Engine.accept_peers(mut e: Engine, listener: i32, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
     for _n in 0u64..64u64 {
         let fd = ht.net.accept(listener)
@@ -115,7 +209,12 @@ fn Engine.accept_peers(mut e: Engine, listener: i32, now: u64) needs { std.sys.F
 
 fn Engine.close_peer(mut e: Engine, s: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
     if !e.peers[s].alive { return }
-    e.free_requests(s)
+    e.release_requests(s)
+    let id = e.peers[s].id
+    if e.by_uid(e.peers[s].torrent) is .Some(i) {
+        e.torrents[i].metas.retain({ m => m.owner != id })
+        e.torrents[i].dial = true
+    }
     let fd = e.peers[s].fd
     // One that is not registered yet must not be registered after it closed.
     let waiting = e.fresh.len()
@@ -126,37 +225,429 @@ fn Engine.close_peer(mut e: Engine, s: u64) needs { std.sys.Fs, std.sys.Net, std
     e.peers[s].inbox = std.bytes.Bytes.new()
     e.peers[s].outbox = std.bytes.Bytes.new()
     e.peers[s].have = []
-    e.peers[s].reqs = []
     e.peers[s].wants = []
-    e.peers[s].meta_buf = []
 }
 
-/// Gives the blocks this peer was asked for back to the others.
-fn Engine.free_requests(mut e: Engine, s: u64) {
-    let reqs = std.mem.replace(mut e.peers[s].reqs, [])
-    if reqs.is_empty() { return }
-    let i = e.by_uid(e.peers[s].torrent) ?? return
-    for k in 0u64..reqs.len() { e.free_block(i, s, reqs[k]) }
+// ---- What each peer was asked for ----
+
+priv fn Peer.in_flight(p: Peer) -> u64 { ht.util.sat_sub(p.in_flight_reqs.len(), p.req_head) }
+
+priv fn Peer.was_asked(p: Peer, piece: u32, begin: u32) -> bool {
+    for k in p.req_head..p.in_flight_reqs.len() { if p.in_flight_reqs[k].piece == piece && p.in_flight_reqs[k].begin == begin { return true } }
+    false
 }
 
-fn Engine.free_block(mut e: Engine, i: u64, s: u64, r: Req) {
-    let slot = e.torrents[i].slot[r.piece.to_u64()]
-    if slot < 0i32 { return }
-    let b = (r.begin.to_u64()) / BLOCK
-    let a = slot.to_u64()
-    let state = e.torrents[i].active[a].blocks[b]
-    if state == 0u8 || state == 2u8 { return }
-    // In the last pieces several peers may be asked for the same block.
-    let uid = if state == 3u8 { e.torrents[i].uid } else { 0u64 }
-    for o in 0u64..e.peers.len() {
-        if uid == 0u64 { break }
-        if o == s || !e.peers[o].alive || e.peers[o].torrent != uid { continue }
-        for k in 0u64..e.peers[o].reqs.len() { if e.peers[o].reqs[k].piece == r.piece && e.peers[o].reqs[k].begin == r.begin { return } }
+/// Takes one request off the queue: usually the first, and the order of the others stays. False when it wasn't there.
+priv fn Peer.pop_request(mut p: Peer, piece: u32, begin: u32) -> bool {
+    let n = p.in_flight_reqs.len()
+    let h = p.req_head
+    if h >= n { return false }
+    if p.in_flight_reqs[h].piece == piece && p.in_flight_reqs[h].begin == begin {
+        p.req_head = h + 1u64
+        if p.req_head == n {
+            p.in_flight_reqs.clear()
+            p.req_head = 0u64
+        } else if p.req_head >= 128u64 && p.req_head * 2u64 >= n {
+            let left = n - p.req_head
+            for k in 0u64..left { p.in_flight_reqs[k] = p.in_flight_reqs[p.req_head + k] }
+            p.in_flight_reqs.truncate(left)
+            p.req_head = 0u64
+        }
+        return true
     }
-    e.torrents[i].active[a].blocks[b] = 0u8
-    e.torrents[i].active[a].low = std.num.min(e.torrents[i].active[a].low, b)
-    e.torrents[i].rev += 1u64
+    for k in (h + 1u64)..n {
+        if p.in_flight_reqs[k].piece == piece && p.in_flight_reqs[k].begin == begin {
+            for j in k..(n - 1u64) { p.in_flight_reqs[j] = p.in_flight_reqs[j + 1u64] }
+            p.in_flight_reqs.truncate(n - 1u64)
+            return true
+        }
+    }
+    false
 }
+
+/// Gives everything this peer was asked for, and the pieces it claimed, back to the others.
+fn Engine.release_requests(mut e: Engine, s: u64) {
+    let reqs = std.mem.replace(mut e.peers[s].in_flight_reqs, [])
+    let head = e.peers[s].req_head
+    e.peers[s].req_head = 0u64
+    e.peers[s].owned_piece = -1i64
+    let i = e.by_uid(e.peers[s].torrent) ?? return
+    for k in head..reqs.len() { e.release_block(i, s, reqs[k]) }
+    let id = e.peers[s].id
+    for a in 0u64..e.torrents[i].in_flight.len() {
+        if e.torrents[i].in_flight[a].active && !e.torrents[i].in_flight[a].verifying && e.torrents[i].in_flight[a].owner_peer == id { e.disown(i, a) }
+    }
+    e.torrents[i].refill = true
+}
+
+/// The peer that claimed a piece won't finish it, so anyone may.
+fn Engine.disown(mut e: Engine, i: u64, a: u64) {
+    e.torrents[i].in_flight[a].owner_peer = 0u64
+    if !e.torrents[i].exclusive_only[e.torrents[i].in_flight[a].piece.to_u64()] { return }
+    // A piece that must come from one peer alone starts over with the next.
+    for b in 0u64..e.torrents[i].in_flight[a].block_state.len() { e.torrents[i].in_flight[a].block_state[b] = 0u8 }
+    e.torrents[i].in_flight[a].next_block = 0u32
+    e.torrents[i].in_flight[a].missing_blocks = e.torrents[i].in_flight[a].num_blocks
+    e.torrents[i].in_flight[a].contributors = []
+}
+
+/// A block won't come from peer `s` after all.
+fn Engine.release_block(mut e: Engine, i: u64, s: u64, r: Req) {
+    let pu = r.piece.to_u64()
+    if pu >= e.torrents[i].in_flight_slot.len() { return }
+    let islot = e.torrents[i].in_flight_slot[pu]
+    if islot < 0i32 { return }
+    let a = islot.to_u64()
+    let b = (r.begin / BLOCK_LEN).to_u64()
+    if b >= e.torrents[i].in_flight[a].block_state.len() || e.torrents[i].in_flight[a].block_state[b] != 1u8 { return }
+    if e.torrents[i].in_flight[a].block_hedges[b] > 0u8 {
+        // Another peer may still be sending it.
+        let uid = e.torrents[i].uid
+        for o in 0u64..e.peers.len() { if o != s && e.peers[o].alive && e.peers[o].torrent == uid && e.peers[o].was_asked(r.piece, r.begin) { return } }
+    }
+    e.torrents[i].in_flight[a].block_state[b] = 0u8
+    if b.to_u32() < e.torrents[i].in_flight[a].next_block { e.torrents[i].in_flight[a].next_block = b.to_u32() }
+}
+
+/// Forgets a piece that was begun: its file is no longer chosen, or the torrent stops.
+fn Engine.drop_piece(mut e: Engine, i: u64, a: u64) {
+    let piece = e.torrents[i].in_flight[a].piece
+    let uid = e.torrents[i].uid
+    for s in 0u64..e.peers.len() {
+        if !e.peers[s].alive || e.peers[s].torrent != uid { continue }
+        if e.peers[s].owned_piece == piece.to_i64() { e.peers[s].owned_piece = -1i64 }
+        let kept: Vec<Req> = []
+        for k in e.peers[s].req_head..e.peers[s].in_flight_reqs.len() {
+            let r = e.peers[s].in_flight_reqs[k]
+            if r.piece == piece { ht.wire.write_cancel(mut e.peers[s].outbox, r.piece, r.begin, r.len) } else { kept.push(r) }
+        }
+        e.peers[s].in_flight_reqs = move kept
+        e.peers[s].req_head = 0u64
+    }
+    let buf = std.mem.replace(mut e.torrents[i].in_flight[a].buf, std.bytes.Bytes.new())
+    e.give_buf(move buf)
+    e.end_piece(i, piece)
+    e.torrents[i].next_bulk_piece = std.num.min(e.torrents[i].next_bulk_piece, piece.to_u64())
+}
+
+/// Frees the place a piece had among those being downloaded.
+fn Engine.end_piece(mut e: Engine, i: u64, piece: u32) {
+    let islot = e.torrents[i].in_flight_slot[piece.to_u64()]
+    if islot < 0i32 { return }
+    let a = islot.to_u64()
+    e.torrents[i].in_flight[a].active = false
+    e.torrents[i].in_flight[a].verifying = false
+    e.torrents[i].in_flight_slot[piece.to_u64()] = -1i32
+    e.torrents[i].active_in_flight = ht.util.sat_sub(e.torrents[i].active_in_flight, 1u64)
+}
+
+/// Drops the begun pieces that nobody wants any more; all of them when the torrent stops.
+fn Engine.prune(mut e: Engine, i: u64, all: bool) {
+    for a in 0u64..e.torrents[i].in_flight.len() {
+        if !e.torrents[i].in_flight[a].active || e.torrents[i].in_flight[a].verifying { continue }
+        let piece = e.torrents[i].in_flight[a].piece
+        if all || (!e.torrents[i].needed[piece.to_u64()] && !e.torrents[i].urgent.contains(piece)) { e.drop_piece(i, a) }
+    }
+}
+
+// ---- Which block to ask whom for ----
+
+/// How many requests a peer may have open.
+fn Engine.effective_window(e: Engine, i: u64, s: u64) -> u64 {
+    let reqq = std.num.max(e.peers[s].reqq, 1u64)
+    if e.torrents[i].urgent.is_empty() { return std.num.min(REQUEST_WINDOW, reqq) }
+    let uid = e.torrents[i].uid
+    let unchoked = 0u64
+    for o in 0u64..e.peers.len() { if e.peers[o].alive && e.peers[o].torrent == uid && e.peers[o].shaken && !e.peers[o].choking { unchoked += 1u64 } }
+    let most = std.num.min(STREAM_WINDOW, reqq)
+    if unchoked <= 1u64 { return most }
+    let least = std.num.min(16u64, most)
+    if e.peers[s].est_bps == 0u64 { return least }
+    // About half a second of what the peer delivers, so a seek is answered quickly.
+    std.num.min(std.num.max(e.peers[s].est_bps / 32768u64, least), most)
+}
+
+/// How many pieces may be in memory at once: 24 of 4 MB, and more when they are small.
+fn Engine.piece_limit(e: Engine, i: u64) -> u64 {
+    let size = match e.torrents[i].meta {
+        .Some(m) => std.num.max(m.piece_length.to_u64(), 1u64)
+        .None => return 0u64
+    }
+    std.num.min(std.num.max(100663296u64 / size, 8u64), 256u64)
+}
+
+/// The place of `piece` among those being downloaded, making one when there is room.
+fn Engine.ensure_in_flight(mut e: Engine, i: u64, piece: u32, owner_peer: u64, urgent: bool) -> Option<u64> {
+    let pu = piece.to_u64()
+    if pu >= e.torrents[i].in_flight_slot.len() { return .None }
+    let existing = e.torrents[i].in_flight_slot[pu]
+    if existing >= 0i32 { return .Some(existing.to_u64()) }
+    if !urgent && e.torrents[i].active_in_flight >= e.piece_limit(i) { return .None }
+    let piece_len = match e.torrents[i].meta {
+        .Some(m) => m.piece_size(piece)
+        .None => return .None
+    }
+    if piece_len == 0u32 { return .None }
+    let num_blocks = (piece_len + BLOCK_LEN - 1u32) / BLOCK_LEN
+    let nb = num_blocks.to_u64()
+    let buf = e.take_buf(piece_len.to_u64())
+    let entry = InFlightPiece {
+        piece, piece_len, num_blocks, block_state: Vec.filled<u8>(nb, 0u8), block_req_ms: Vec.filled<u64>(nb, 0u64), block_hedges: Vec.filled<u8>(nb, 0u8),
+        next_block: 0u32, missing_blocks: num_blocks, buf: move buf, contributors: [], owner_peer, verifying: false, active: true,
+    }
+    let slot = e.torrents[i].in_flight.len()
+    for a in 0u64..e.torrents[i].in_flight.len() { if !e.torrents[i].in_flight[a].active { slot = a; break } }
+    if slot == e.torrents[i].in_flight.len() { e.torrents[i].in_flight.push(move entry) } else { e.torrents[i].in_flight[slot] = move entry }
+    e.torrents[i].in_flight_slot[pu] = slot.to_i32()
+    e.torrents[i].active_in_flight += 1u64
+    .Some(slot)
+}
+
+/// Asks peer `s` for one block.
+fn Engine.issue(mut e: Engine, i: u64, s: u64, a: u64, b: u32, hedge: bool, now: u64) {
+    let bu = b.to_u64()
+    let piece = e.torrents[i].in_flight[a].piece
+    let begin = b * BLOCK_LEN
+    let len = std.num.min(e.torrents[i].in_flight[a].piece_len - begin, BLOCK_LEN)
+    e.torrents[i].in_flight[a].block_state[bu] = 1u8
+    e.torrents[i].in_flight[a].block_req_ms[bu] = now
+    let copies = e.torrents[i].in_flight[a].block_hedges[bu]
+    e.torrents[i].in_flight[a].block_hedges[bu] = if !hedge { 0u8 } else if copies < 250u8 { copies + 1u8 } else { copies }
+    if e.peers[s].in_flight() == 0u64 { e.peers[s].fed = now }
+    ht.wire.write_request(mut e.peers[s].outbox, piece, begin, len)
+    e.peers[s].in_flight_reqs.push(Req { piece, begin, len })
+    e.peers[s].spoke = now
+    if e.opts.down > 0u64 { e.down_tokens = ht.util.sat_sub(e.down_tokens, len.to_u64()) }
+}
+
+/// Asks peer `s` for up to `budget` blocks of `piece`; returns how many.
+fn Engine.request_blocks(mut e: Engine, i: u64, s: u64, piece: u32, allow_shared: bool, allow_hedge: bool, urgent: bool, budget: u64, now: u64) -> u64 {
+    let pu = piece.to_u64()
+    if budget == 0u64 || !e.peers[s].has(pu) || pu >= e.torrents[i].have.len() || e.torrents[i].have[pu] { return 0u64 }
+    let pid = e.peers[s].id
+    let excl = e.torrents[i].exclusive_only[pu]
+    let existing = e.torrents[i].in_flight_slot[pu]
+    if existing >= 0i32 {
+        let x = existing.to_u64()
+        if e.torrents[i].in_flight[x].verifying { return 0u64 }
+        let owner = e.torrents[i].in_flight[x].owner_peer
+        if (excl || !allow_shared) && owner != 0u64 && owner != pid { return 0u64 }
+    }
+    let a = e.ensure_in_flight(i, piece, if excl || !allow_shared { pid } else { 0u64 }, urgent) ?? return 0u64
+    if excl { e.torrents[i].in_flight[a].owner_peer = pid }
+    let nblocks = e.torrents[i].in_flight[a].num_blocks
+    let issued = 0u64
+    // From the cursor on, blocks nobody was asked for.
+    let start = e.torrents[i].in_flight[a].next_block
+    let b = start
+    while b < nblocks && issued < budget {
+        if e.torrents[i].in_flight[a].block_state[b.to_u64()] == 0u8 {
+            e.issue(i, s, a, b, false, now)
+            issued += 1u64
+        }
+        b += 1u32
+    }
+    e.torrents[i].in_flight[a].next_block = b
+    if !allow_hedge || excl || issued >= budget { return issued }
+    // A block that is overdue (0.4 s, then twice as long each time) is asked for from this peer too.
+    let overdue = 0u64
+    for h in 0u32..nblocks {
+        if overdue >= 4u64 || issued >= budget { break }
+        let hu = h.to_u64()
+        if e.torrents[i].in_flight[a].block_state[hu] != 1u8 { continue }
+        let hedges = e.torrents[i].in_flight[a].block_hedges[hu]
+        if hedges >= 3u8 || ht.util.sat_sub(now, e.torrents[i].in_flight[a].block_req_ms[hu]) < (400u64 << hedges.to_u64()) { continue }
+        if e.peers[s].was_asked(piece, h * BLOCK_LEN) { continue }
+        e.issue(i, s, a, h, true, now)
+        issued += 1u64
+        overdue += 1u64
+    }
+    // A peer with nothing else to do helps with the last few blocks.
+    if issued == 0u64 && e.peers[s].in_flight() == 0u64 && e.torrents[i].in_flight[a].missing_blocks <= 4u32 {
+        for h in 0u32..nblocks {
+            if issued >= std.num.min(budget, 2u64) { break }
+            if e.torrents[i].in_flight[a].block_state[h.to_u64()] != 1u8 { continue }
+            e.issue(i, s, a, h, true, now)
+            issued += 1u64
+        }
+    }
+    issued
+}
+
+/// Fills a peer's request queue: what a player waits for, the piece it claimed, a new piece in order, then helping others.
+fn Engine.fill(mut e: Engine, i: u64, s: u64, now: u64) {
+    if !e.peers[s].alive || !e.peers[s].shaken || e.peers[s].choking { return }
+    if !e.torrents[i].running || !e.torrents[i].ready || e.torrents[i].meta.is_none() { return }
+    if e.torrents[i].finished() && e.torrents[i].urgent.is_empty() { return }
+    let budget = ht.util.sat_sub(e.effective_window(i, s), e.peers[s].in_flight())
+    if e.opts.down > 0u64 { budget = std.num.min(budget, e.down_tokens / BLOCK) }
+    if budget == 0u64 { return }
+    for k in 0u64..e.torrents[i].urgent.len() {
+        let p = e.torrents[i].urgent[k]
+        budget -= e.request_blocks(i, s, p, true, k < 4u64, true, budget, now)
+        if budget == 0u64 { return }
+    }
+    if e.peers[s].owned_piece >= 0i64 {
+        let own = e.peers[s].owned_piece.to_u64()
+        let used = if e.torrents[i].in_flight_slot[own] >= 0i32 { e.request_blocks(i, s, own.to_u32(), false, false, false, budget, now) } else { 0u64 }
+        if used == 0u64 { e.peers[s].owned_piece = -1i64 }
+        budget -= used
+        if budget == 0u64 { return }
+    }
+    // The cursor moves past pieces that are here, claimed or not wanted.
+    let n = e.torrents[i].have.len()
+    while e.torrents[i].next_bulk_piece < n && !e.unclaimed(i, e.torrents[i].next_bulk_piece) { e.torrents[i].next_bulk_piece += 1u64 }
+    let most = e.piece_limit(i)
+    for p in e.torrents[i].next_bulk_piece..n {
+        if budget == 0u64 { return }
+        if e.torrents[i].active_in_flight >= most { break }
+        if !e.unclaimed(i, p) || !e.peers[s].has(p) { continue }
+        let used = e.request_blocks(i, s, p.to_u32(), false, false, false, budget, now)
+        if used == 0u64 { break }
+        e.peers[s].owned_piece = p.to_i64()
+        budget -= used
+    }
+    // Every wanted piece was begun: overdue blocks are asked for twice, so one slow peer can't hold up the end.
+    while e.torrents[i].next_bulk_piece < n && !e.unclaimed(i, e.torrents[i].next_bulk_piece) { e.torrents[i].next_bulk_piece += 1u64 }
+    let endgame = e.torrents[i].next_bulk_piece >= n
+    for a in 0u64..e.torrents[i].in_flight.len() {
+        if budget == 0u64 { return }
+        if !e.torrents[i].in_flight[a].active || e.torrents[i].in_flight[a].verifying { continue }
+        let p = e.torrents[i].in_flight[a].piece
+        budget -= e.request_blocks(i, s, p, true, endgame, false, budget, now)
+    }
+}
+
+fn Engine.unclaimed(e: Engine, i: u64, p: u64) -> bool { e.torrents[i].needed[p] && !e.torrents[i].have[p] && e.torrents[i].in_flight_slot[p] < 0i32 }
+
+/// Fills every peer of a torrent, starting with another one each time so a speed limit is shared fairly.
+fn Engine.fill_all(mut e: Engine, i: u64, now: u64) {
+    e.torrents[i].refill = false
+    let uid = e.torrents[i].uid
+    let n = e.peers.len()
+    if n == 0u64 { return }
+    e.turns += 1u64
+    let from = e.turns % n
+    for k in 0u64..n {
+        let s = (from + k) % n
+        if !e.peers[s].alive || !e.peers[s].shaken || e.peers[s].torrent != uid { continue }
+        e.sync_interest(s, i)
+        e.fill(i, s, now)
+    }
+}
+
+/// The pieces a player waits for changed. After a jump, everything else is taken back so they come first.
+fn Engine.set_urgent(mut e: Engine, i: u64, move want: Vec<u32>) {
+    let jumped = !want.is_empty() && !e.torrents[i].urgent.contains(want[0u64])
+    e.torrents[i].urgent = move want
+    e.torrents[i].refill = true
+    if e.torrents[i].urgent.is_empty() { e.prune(i, false) }
+    if !jumped { return }
+    let uid = e.torrents[i].uid
+    for s in 0u64..e.peers.len() {
+        if !e.peers[s].alive || !e.peers[s].shaken || e.peers[s].torrent != uid { continue }
+        let kept: Vec<Req> = []
+        let dropped: Vec<Req> = []
+        for k in e.peers[s].req_head..e.peers[s].in_flight_reqs.len() {
+            let r = e.peers[s].in_flight_reqs[k]
+            if e.torrents[i].urgent.contains(r.piece) { kept.push(r) } else { dropped.push(r) }
+        }
+        e.peers[s].in_flight_reqs = move kept
+        e.peers[s].req_head = 0u64
+        e.peers[s].owned_piece = -1i64
+        for k in 0u64..dropped.len() {
+            ht.wire.write_cancel(mut e.peers[s].outbox, dropped[k].piece, dropped[k].begin, dropped[k].len)
+            e.release_block(i, s, dropped[k])
+        }
+    }
+}
+
+fn Engine.sync_interest(mut e: Engine, s: u64, i: u64) {
+    // A magnet link's first peers hear it at once, as before.
+    let want = !e.torrents[i].finished() || !e.torrents[i].urgent.is_empty()
+    if want == e.peers[s].interested { return }
+    e.peers[s].interested = want
+    ht.wire.write_simple(mut e.peers[s].outbox, if want { ht.wire.MSG_INTERESTED } else { ht.wire.MSG_NOT_INTERESTED })
+}
+
+/// A block arrived: copy it to its piece, and hand the piece to a worker once it is whole.
+fn Engine.block_came(mut e: Engine, s: u64, i: u64, piece: u32, begin: u32, data: [u8], now: u64) {
+    let len = data.len()
+    e.torrents[i].down += len
+    e.dirty = true
+    e.peers[s].fed = now
+    e.peers[s].win_bytes += len
+    let span = ht.util.sat_sub(now, e.peers[s].win_start)
+    if span >= 150u64 {
+        let sample = e.peers[s].win_bytes * 1000u64 / span
+        e.peers[s].est_bps = if e.peers[s].est_bps == 0u64 { sample } else { e.peers[s].est_bps / 4u64 * 3u64 + sample / 4u64 }
+        e.peers[s].win_bytes = 0u64
+        e.peers[s].win_start = now
+    }
+    let _ = e.peers[s].pop_request(piece, begin)
+    let pu = piece.to_u64()
+    if pu >= e.torrents[i].in_flight_slot.len() || begin % BLOCK_LEN != 0u32 { return }
+    let islot = e.torrents[i].in_flight_slot[pu]
+    if islot < 0i32 { return }
+    let a = islot.to_u64()
+    let b = (begin / BLOCK_LEN).to_u64()
+    if e.torrents[i].in_flight[a].verifying || b >= e.torrents[i].in_flight[a].block_state.len() || e.torrents[i].in_flight[a].block_state[b] == 2u8 { return }
+    if len != std.num.min(e.torrents[i].in_flight[a].piece_len.to_u64() - begin.to_u64(), BLOCK) { return }
+    let id = e.peers[s].id
+    if e.torrents[i].exclusive_only[pu] && e.torrents[i].in_flight[a].owner_peer != id { return }
+    e.torrents[i].in_flight[a].buf.copy_from_slice(begin.to_u64(), data, 0u64, len)
+    e.torrents[i].in_flight[a].block_state[b] = 2u8
+    e.torrents[i].in_flight[a].missing_blocks -= 1u32
+    if !e.torrents[i].in_flight[a].contributors.contains(id) { e.torrents[i].in_flight[a].contributors.push(id) }
+    if e.torrents[i].in_flight[a].block_hedges[b] > 0u8 {
+        // The others that were asked for it needn't send it.
+        let uid = e.torrents[i].uid
+        for o in 0u64..e.peers.len() {
+            if o == s || !e.peers[o].alive || e.peers[o].torrent != uid { continue }
+            if e.peers[o].pop_request(piece, begin) { ht.wire.write_cancel(mut e.peers[o].outbox, piece, begin, len.to_u32()) }
+        }
+    }
+    if e.torrents[i].in_flight[a].missing_blocks > 0u32 { return }
+    e.torrents[i].in_flight[a].verifying = true
+    let buf = std.mem.replace(mut e.torrents[i].in_flight[a].buf, std.bytes.Bytes.new())
+    e.push_job(i, piece, .Write, move buf)
+}
+
+/// A worker checked a piece and wrote it when it was good.
+fn Engine.verified(mut e: Engine, i: u64, piece: u32, good: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let p = piece.to_u64()
+    let islot = e.torrents[i].in_flight_slot[p]
+    let from: Vec<u64> = if islot >= 0i32 { std.mem.replace(mut e.torrents[i].in_flight[islot.to_u64()].contributors, []) } else { [] }
+    e.end_piece(i, piece)
+    e.torrents[i].refill = true
+    if !good {
+        e.torrents[i].next_bulk_piece = std.num.min(e.torrents[i].next_bulk_piece, p)
+        if from.len() == 1u64 {
+            for s in 0u64..e.peers.len() { if e.peers[s].alive && e.peers[s].id == from[0u64] { e.ban(s, i) } }
+        } else {
+            // One of several lied. Next time a single peer sends the whole piece, which shows who.
+            e.torrents[i].exclusive_only[p] = true
+        }
+        return
+    }
+    if e.torrents[i].have[p] { return }
+    e.torrents[i].have[p] = true
+    e.torrents[i].resume_dirty = true
+    e.dirty = true
+    let size = match e.torrents[i].meta {
+        .Some(m) => m.piece_size(piece).to_u64()
+        .None => 0u64
+    }
+    e.torrents[i].have_bytes += size
+    if e.torrents[i].needed[p] { e.torrents[i].sel_have += size }
+    let uid = e.torrents[i].uid
+    for s in 0u64..e.peers.len() {
+        if e.peers[s].alive && e.peers[s].shaken && e.peers[s].torrent == uid && e.peers[s].told { ht.wire.write_have(mut e.peers[s].outbox, piece) }
+    }
+    e.refresh(i)
+}
+
+// ---- Messages ----
 
 fn Engine.peer_event(mut e: Engine, token: u64, readable: bool, writable: bool, failed: bool, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
     let s = token & 0xffffu64
@@ -219,7 +710,7 @@ fn Engine.shake(mut e: Engine, s: u64, data: [u8], now: u64) -> bool needs { std
     if incoming {
         let n = 0u64
         for o in 0u64..e.peers.len() { if e.peers[o].alive && e.peers[o].torrent == uid { n += 1u64 } }
-        if n >= 40u64 || e.torrents[i].banned.contains(ht.util.Addr { port: 0u16, ..e.peers[s].addr }) { return false }
+        if n >= MAX_PEERS_PER_TORRENT + 1u64 || e.torrents[i].banned.contains(ht.util.Addr { port: 0u16, ..e.peers[s].addr }) { return false }
         e.peers[s].torrent = uid
         ht.wire.write_handshake(mut e.peers[s].outbox, e.torrents[i].hash, e.peer_id)
     }
@@ -238,6 +729,7 @@ fn Engine.shake(mut e: Engine, s: u64, data: [u8], now: u64) -> bool needs { std
         e.peers[s].outbox.push_byte(ht.wire.MSG_PORT)
         e.peers[s].outbox.push_u16_be(e.dht.port)
     }
+    e.sync_interest(s, i)
     // Every peer may download the pieces we have.
     ht.wire.write_simple(mut e.peers[s].outbox, ht.wire.MSG_UNCHOKE)
     true
@@ -259,14 +751,11 @@ fn Engine.tell_extensions(mut e: Engine, s: u64, i: u64) {
         .Some(m) => .Some(m.raw_info.len())
         .None => .None
     }
-    ht.wire.write_ext_handshake(mut e.peers[s].outbox, size, e.port, e.torrents[i].private(), 250u32)
+    ht.wire.write_ext_handshake(mut e.peers[s].outbox, size, e.port, e.torrents[i].private(), 512u32)
 }
 
 /// The torrent's pieces became known while this peer was connected.
 fn Engine.metadata_ready(mut e: Engine, s: u64, i: u64) {
-    e.peers[s].meta_buf = []
-    e.peers[s].meta_got = []
-    e.peers[s].meta_asked = []
     // It claimed its pieces before we knew how many there are.
     let n = e.torrents[i].have.len()
     if !fits(e.peers[s].have, n) { e.peers[s].have = [] }
@@ -287,7 +776,9 @@ priv fn bit(bits: Vec<u8>, p: u64) -> bool {
     p / 8u64 < bits.len() && (bits[p / 8u64] & (128u8 >> (p % 8u64).to_u8())) != 0u8
 }
 
-priv fn Peer.has(p: Peer, piece: u64) -> bool { p.have_all || bit(p.have, piece) }
+priv fn Peer.has(p: Peer, piece: u64) -> bool {
+    (p.have_all || bit(p.have, piece)) && (p.refused.is_empty() || !p.refused.contains(piece.to_u32()))
+}
 
 priv fn Peer.complete(p: Peer, n: u64) -> bool {
     if p.have_all { return true }
@@ -304,12 +795,13 @@ fn Engine.message(mut e: Engine, s: u64, m: [u8], now: u64) -> bool needs { std.
     let pieces = if e.torrents[i].meta.is_some() && !e.torrents[i].have.is_empty() { e.torrents[i].have.len() } else { MAX_PIECES }
     if id == ht.wire.MSG_CHOKE {
         e.peers[s].choking = true
-        // With the Fast extension a peer refuses each request by itself.
-        if !e.peers[s].fast { e.free_requests(s) }
+        e.release_requests(s)
         return body == 0u64
     }
     if id == ht.wire.MSG_UNCHOKE {
         e.peers[s].choking = false
+        e.peers[s].refused = []
+        e.fill(i, s, now)
         return body == 0u64
     }
     if id == ht.wire.MSG_INTERESTED || id == ht.wire.MSG_NOT_INTERESTED { return body == 0u64 }
@@ -319,7 +811,8 @@ fn Engine.message(mut e: Engine, s: u64, m: [u8], now: u64) -> bool needs { std.
         if p >= pieces { return false }
         if p / 8u64 >= e.peers[s].have.len() { ht.util.stretch(mut e.peers[s].have, p / 8u64 + 1u64) }
         e.peers[s].have[p / 8u64] = e.peers[s].have[p / 8u64] | (128u8 >> (p % 8u64).to_u8())
-        e.peers[s].idle_rev = 0u64
+        e.sync_interest(s, i)
+        e.fill(i, s, now)
         return true
     }
     if id == ht.wire.MSG_BITFIELD {
@@ -328,35 +821,43 @@ fn Engine.message(mut e: Engine, s: u64, m: [u8], now: u64) -> bool needs { std.
         if pieces != MAX_PIECES && (body != (pieces + 7u64) / 8u64 || !fits(bits, pieces)) { return false }
         e.peers[s].have = move bits
         e.peers[s].have_all = false
-        e.peers[s].idle_rev = 0u64
+        e.sync_interest(s, i)
+        e.fill(i, s, now)
         return true
     }
     if id == ht.wire.MSG_HAVE_ALL || id == ht.wire.MSG_HAVE_NONE {
         if !e.peers[s].fast || body != 0u64 { return false }
         e.peers[s].have_all = id == ht.wire.MSG_HAVE_ALL
-        e.peers[s].idle_rev = 0u64
+        e.sync_interest(s, i)
+        e.fill(i, s, now)
         return true
     }
     if id == ht.wire.MSG_REQUEST || id == ht.wire.MSG_CANCEL || id == ht.wire.MSG_REJECT_REQUEST {
         if body != 12u64 { return false }
-        let r = Req { piece: ht.util.read_u32_be(m, 1u64), begin: ht.util.read_u32_be(m, 5u64), len: ht.util.read_u32_be(m, 9u64), at: now }
+        let r = Req { piece: ht.util.read_u32_be(m, 1u64), begin: ht.util.read_u32_be(m, 5u64), len: ht.util.read_u32_be(m, 9u64) }
         if id == ht.wire.MSG_REQUEST { return e.asked(s, i, r) }
         if id == ht.wire.MSG_CANCEL {
             e.peers[s].wants.retain({ w => w.piece != r.piece || w.begin != r.begin })
             return true
         }
-        let n = e.peers[s].reqs.len()
-        e.peers[s].reqs.retain({ q => q.piece != r.piece || q.begin != r.begin })
-        if e.peers[s].reqs.len() < n {
-            e.free_block(i, s, r)
-            // Don't ask again at once for what it just refused.
-            e.peers[s].idle_rev = e.torrents[i].rev
+        if e.peers[s].pop_request(r.piece, r.begin) {
+            e.release_block(i, s, r)
+            // Another peer gets the piece it refuses, and it isn't asked for that one again until it unchokes us anew.
+            if e.peers[s].owned_piece == r.piece.to_i64() { e.peers[s].owned_piece = -1i64 }
+            if !e.peers[s].refused.contains(r.piece) { e.peers[s].refused.push(r.piece) }
+            let islot = if r.piece.to_u64() < e.torrents[i].in_flight_slot.len() { e.torrents[i].in_flight_slot[r.piece.to_u64()] } else { -1i32 }
+            if islot >= 0i32 {
+                let a = islot.to_u64()
+                if !e.torrents[i].in_flight[a].verifying && e.torrents[i].in_flight[a].owner_peer == e.peers[s].id { e.disown(i, a) }
+            }
+            e.torrents[i].refill = true
         }
         return true
     }
     if id == ht.wire.MSG_PIECE {
         if body < 9u64 || body > BLOCK + 8u64 { return false }
         e.block_came(s, i, ht.util.read_u32_be(m, 1u64), ht.util.read_u32_be(m, 5u64), m[9u64..m.len()], now)
+        e.fill(i, s, now)
         return true
     }
     if id == ht.wire.MSG_PORT {
@@ -428,231 +929,24 @@ fn Engine.serve_uploads(mut e: Engine, now: u64) needs { std.sys.Fs, std.sys.Net
     }
 }
 
-fn Engine.block_came(mut e: Engine, s: u64, i: u64, piece: u32, begin: u32, data: [u8], now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
-    let at: Option<u64> = .None
-    for k in 0u64..e.peers[s].reqs.len() { if e.peers[s].reqs[k].piece == piece && e.peers[s].reqs[k].begin == begin { at = .Some(k); break } }
-    let len = data.len()
-    // A late answer to a request we gave up on.
-    let .Some(k) = at else { return }
-    if e.peers[s].reqs[k].len.to_u64() != len { return }
-    ht.util.drop_at(mut e.peers[s].reqs, k)
-    e.torrents[i].down += len
-    e.dirty = true
-    // Ask for about two seconds of data at a time.
-    e.peers[s].win_bytes += len
-    let span = ht.util.sat_sub(now, e.peers[s].since)
-    if span >= 1000u64 {
-        let blocks = e.peers[s].win_bytes * 2000u64 / span / BLOCK
-        e.peers[s].window = std.num.min(std.num.max(blocks, 32u64), std.num.min(std.num.max(e.peers[s].reqq, 1u64), 1000u64))
-        e.peers[s].win_bytes = 0u64
-        e.peers[s].since = now
-    }
-    let slot = e.torrents[i].slot[piece.to_u64()]
-    if slot < 0i32 { return }
-    let a = slot.to_u64()
-    let b = begin.to_u64() / BLOCK
-    let shared = e.torrents[i].active[a].blocks[b] == 3u8
-    if e.torrents[i].active[a].blocks[b] == 2u8 { return }
-    e.torrents[i].active[a].buf.copy_from_slice(begin.to_u64(), data, 0u64, len)
-    e.torrents[i].active[a].blocks[b] = 2u8
-    e.torrents[i].active[a].got += 1u64
-    let id = e.peers[s].id
-    if !e.torrents[i].active[a].from.contains(id) { e.torrents[i].active[a].from.push(id) }
-    // Others that were asked for the same block needn't send it.
-    let uid = e.torrents[i].uid
-    for o in 0u64..e.peers.len() {
-        if !shared { break }
-        if o == s || !e.peers[o].alive || e.peers[o].torrent != uid { continue }
-        for q in 0u64..e.peers[o].reqs.len() {
-            if e.peers[o].reqs[q].piece == piece && e.peers[o].reqs[q].begin == begin {
-                ht.wire.write_cancel(mut e.peers[o].outbox, piece, begin, len.to_u32())
-                ht.util.drop_at(mut e.peers[o].reqs, q)
-                break
-            }
-        }
-    }
-    if e.torrents[i].active[a].got < e.torrents[i].active[a].blocks.len() { return }
-    // The piece is whole: a worker checks it and writes it out.
-    let last = e.torrents[i].active.len() - 1u64
-    let taken: Option<Active> = try { .Some(e.torrents[i].active.swap_remove(a)?) } catch { _ => .None }
-    if a < last {
-        let moved = e.torrents[i].active[a].piece.to_u64()
-        e.torrents[i].slot[moved] = a.to_i32()
-    }
-    e.torrents[i].slot[piece.to_u64()] = BUSY
-    if move taken is .Some(full) {
-        let Active { piece: _, buf, blocks: _, low: _, got: _, from, only: _ } = move full
-        e.senders.push((uid, piece, move from))
-        e.push_job(i, piece, .Write, move buf)
-    }
+/// Ten times a second: connections that don't come about, and peers that owe us blocks and went silent.
+fn Engine.time_out(mut e: Engine, s: u64, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let late = if e.peers[s].connecting { now > e.peers[s].since + CONNECT_TIMEOUT_MS }
+        else if !e.peers[s].shaken { now > e.peers[s].since + HANDSHAKE_TIMEOUT_MS }
+        else { e.peers[s].in_flight() > 0u64 && now > std.num.max(e.peers[s].fed, e.peers[s].heard) + READ_TIMEOUT_MS || e.peers[s].in_flight() > 0u64 && now > e.peers[s].fed + 60000u64 }
+    if late { e.close_peer(s) }
 }
 
-/// How many pieces may be in memory at once.
-fn Engine.piece_limit(e: Engine, i: u64) -> u64 {
-    let size = match e.torrents[i].meta {
-        .Some(m) => m.piece_length.to_u64()
-        .None => 1u64
-    }
-    std.num.min(std.num.max(201326592u64 / size, 4u64), 64u64)
-}
-
-/// Fills a peer's request queue.
-fn Engine.request(mut e: Engine, s: u64, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
-    let i = e.by_uid(e.peers[s].torrent) ?? return
-    e.sync_interest(s, i)
-    if e.peers[s].choking || !e.torrents[i].ready || !e.torrents[i].running { return }
-    if e.peers[s].idle_rev == e.torrents[i].rev || e.peers[s].reqs.len() * 4u64 > e.peers[s].window * 3u64 { return }
-    while e.peers[s].reqs.len() < e.peers[s].window {
-        if e.opts.down > 0u64 && e.down_tokens < BLOCK { return }
-        let pick = e.pick(s, i) ?? {
-            e.peers[s].idle_rev = e.torrents[i].rev
-            return
-        }
-        let (a, b) = pick
-        let piece = e.torrents[i].active[a].piece
-        let size = e.torrents[i].active[a].buf.len()
-        let begin = b * BLOCK
-        let len = std.num.min(BLOCK, size - begin)
-        e.torrents[i].active[a].blocks[b] = if e.torrents[i].active[a].blocks[b] == 0u8 { 1u8 } else { 3u8 }
-        if e.torrents[i].active[a].low == b { e.torrents[i].active[a].low = b + 1u64 }
-        ht.wire.write_request(mut e.peers[s].outbox, piece, begin.to_u32(), len.to_u32())
-        e.peers[s].reqs.push(Req { piece, begin: begin.to_u32(), len: len.to_u32(), at: now })
-        e.peers[s].spoke = now
-        if e.opts.down > 0u64 { e.down_tokens -= std.num.min(len, e.down_tokens) }
-    }
-}
-
-fn Engine.sync_interest(mut e: Engine, s: u64, i: u64) {
-    // A magnet link's first peers hear it at once, as before.
-    let want = !e.torrents[i].finished() || !e.torrents[i].urgent.is_empty()
-    if want == e.peers[s].interested { return }
-    e.peers[s].interested = want
-    ht.wire.write_simple(mut e.peers[s].outbox, if want { ht.wire.MSG_INTERESTED } else { ht.wire.MSG_NOT_INTERESTED })
-}
-
-/// The next block to ask this peer for, as (active piece, block).
-fn Engine.pick(mut e: Engine, s: u64, i: u64) -> Option<(u64, u64)> {
-    // 1. What a player waits for.
-    for k in 0u64..e.torrents[i].urgent.len() {
-        let p = e.torrents[i].urgent[k].to_u64()
-        if e.torrents[i].have[p] || !e.peers[s].has(p) { continue }
-        let slot = e.torrents[i].slot[p]
-        if slot == BUSY { continue }
-        if slot == NO_SLOT {
-            if e.torrents[i].active.len() < e.piece_limit(i) + 16u64 && e.may_send(i, p, s) { return e.open_piece(i, p) }
-            continue
-        }
-        if e.free_in(i, slot.to_u64(), s) is .Some(b) { return .Some((slot.to_u64(), b)) }
-    }
-    // 2. Pieces already begun.
-    for a in 0u64..e.torrents[i].active.len() {
-        let p = e.torrents[i].active[a].piece.to_u64()
-        if !e.torrents[i].needed[p] || !e.peers[s].has(p) { continue }
-        if e.free_in(i, a, s) is .Some(b) { return .Some((a, b)) }
-    }
-    // 3. A new piece, in order.
-    let n = e.torrents[i].have.len()
-    while e.torrents[i].cursor < n && (e.torrents[i].have[e.torrents[i].cursor] || !e.torrents[i].needed[e.torrents[i].cursor]) { e.torrents[i].cursor += 1u64 }
-    let left = false
-    if e.torrents[i].active.len() < e.piece_limit(i) && e.writing < 48u64 {
-        for p in e.torrents[i].cursor..n {
-            if e.torrents[i].have[p] || !e.torrents[i].needed[p] || e.torrents[i].slot[p] != NO_SLOT { continue }
-            left = true
-            if e.peers[s].has(p) && e.may_send(i, p, s) { return e.open_piece(i, p) }
-        }
-    } else { return .None }
-    // 4. Only requested blocks are left: ask a second peer too, so one slow peer can't hold up the end.
-    if left { return .None }
-    let uid = e.torrents[i].uid
-    for a in 0u64..e.torrents[i].active.len() {
-        let p = e.torrents[i].active[a].piece
-        let only = e.torrents[i].active[a].only
-        if !e.peers[s].has(p.to_u64()) || (only != 0u64 && only != e.peers[s].id) { continue }
-        for b in 0u64..e.torrents[i].active[a].blocks.len() {
-            if e.torrents[i].active[a].blocks[b] == 2u8 { continue }
-            let begin = (b * BLOCK).to_u32()
-            let askers = 0u64
-            let mine = false
-            for o in 0u64..e.peers.len() {
-                if !e.peers[o].alive || e.peers[o].torrent != uid { continue }
-                for q in 0u64..e.peers[o].reqs.len() {
-                    if e.peers[o].reqs[q].piece == p && e.peers[o].reqs[q].begin == begin {
-                        askers += 1u64
-                        if o == s { mine = true }
-                    }
-                }
-            }
-            if !mine && askers < 3u64 { return .Some((a, b)) }
-        }
-    }
-    .None
-}
-
-/// False when the piece came broken before and another peer is to send it alone.
-fn Engine.may_send(e: Engine, i: u64, piece: u64, s: u64) -> bool {
-    for k in 0u64..e.torrents[i].retry.len() {
-        if e.torrents[i].retry[k].0.to_u64() == piece {
-            let id = e.torrents[i].retry[k].1
-            if id == e.peers[s].id { return true }
-            // That peer may have left.
-            for o in 0u64..e.peers.len() { if e.peers[o].alive && e.peers[o].id == id { return false } }
-            return true
-        }
-    }
-    true
-}
-
-fn Engine.free_in(e: Engine, i: u64, a: u64, s: u64) -> Option<u64> {
-    let only = e.torrents[i].active[a].only
-    if only != 0u64 && only != e.peers[s].id {
-        for o in 0u64..e.peers.len() { if e.peers[o].alive && e.peers[o].id == only { return .None } }
-    }
-    for b in e.torrents[i].active[a].low..e.torrents[i].active[a].blocks.len() { if e.torrents[i].active[a].blocks[b] == 0u8 { return .Some(b) } }
-    .None
-}
-
-fn Engine.open_piece(mut e: Engine, i: u64, piece: u64) -> Option<(u64, u64)> {
-    let size = match e.torrents[i].meta {
-        .Some(m) => m.piece_size(piece.to_u32()).to_u64()
-        .None => return .None
-    }
-    let only = 0u64
-    for k in 0u64..e.torrents[i].retry.len() { if e.torrents[i].retry[k].0.to_u64() == piece { only = e.torrents[i].retry[k].1 } }
-    let buf = e.take_buf(size)
-    let a = e.torrents[i].active.len()
-    e.torrents[i].active.push(Active {
-        piece: piece.to_u32(), buf: move buf, blocks: Vec.filled<u8>((size + BLOCK - 1u64) / BLOCK, 0u8), low: 0u64, got: 0u64, from: [], only,
-    })
-    e.torrents[i].slot[piece] = a.to_i32()
-    // Others may take blocks of it too.
-    e.torrents[i].rev += 1u64
-    .Some((a, 0u64))
-}
-
-/// Timeouts, keep-alives and peer exchange, once a second.
+/// Keep-alives and peer exchange, once a second.
 fn Engine.tick_peer(mut e: Engine, s: u64, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
-    if e.peers[s].connecting || !e.peers[s].shaken {
-        if now > e.peers[s].since + 10000u64 { e.close_peer(s) }
-        return
-    }
+    if e.peers[s].connecting || !e.peers[s].shaken { return }
     if now > e.peers[s].heard + 180000u64 {
         e.close_peer(s)
         return
     }
-    for k in 0u64..e.peers[s].reqs.len() {
-        if now > e.peers[s].reqs[k].at + 30000u64 && now > e.peers[s].heard + 5000u64 || now > e.peers[s].reqs[k].at + 120000u64 {
-            e.close_peer(s)
-            return
-        }
-    }
-    for k in 0u64..e.peers[s].meta_asked.len() {
-        if now > e.peers[s].meta_asked[k].1 + 20000u64 {
-            e.close_peer(s)
-            return
-        }
-    }
     let i = e.by_uid(e.peers[s].torrent) ?? return
-    e.request_metadata(s, i, now)
+    // Whatever is still missing of the metadata after a while is asked for again.
+    if e.torrents[i].meta.is_none() && now > e.peers[s].meta_at + 5000u64 { e.request_metadata(s, i, now) }
     if now > e.peers[s].spoke + 60000u64 {
         ht.wire.write_keepalive(mut e.peers[s].outbox)
         e.peers[s].spoke = now
@@ -684,11 +978,8 @@ fn Engine.extension(mut e: Engine, s: u64, i: u64, id: u8, data: [u8], now: u64)
         e.peers[s].meta_id = x.ut_metadata_id
         e.peers[s].pex_id = x.ut_pex_id
         e.peers[s].reqq = x.reqq.to_u64()
-        if e.torrents[i].meta.is_none() && x.metadata_size > 0u64 && x.ut_metadata_id != 0u8 && e.peers[s].meta_buf.is_empty() {
-            e.peers[s].meta_buf = Vec.filled<u8>(x.metadata_size, 0u8)
-            e.peers[s].meta_got = Vec.filled<bool>((x.metadata_size + BLOCK - 1u64) / BLOCK, false)
-            e.request_metadata(s, i, now)
-        }
+        e.peers[s].meta_size = x.metadata_size
+        e.request_metadata(s, i, now)
         return true
     }
     if id == ht.wire.OUR_UT_PEX_ID {
@@ -701,18 +992,30 @@ fn Engine.extension(mut e: Engine, s: u64, i: u64, id: u8, data: [u8], now: u64)
     true
 }
 
+/// Asks a peer for every piece of the metadata that is still missing, all at once. All peers are asked, and the first answers count.
 fn Engine.request_metadata(mut e: Engine, s: u64, i: u64, now: u64) {
-    if e.torrents[i].meta.is_some() || e.peers[s].meta_buf.is_empty() { return }
+    let size = e.peers[s].meta_size
     let id = e.peers[s].meta_id
-    for p in 0u64..e.peers[s].meta_got.len() {
-        if e.peers[s].meta_asked.len() >= 4u64 { return }
-        if e.peers[s].meta_got[p] { continue }
-        let asked = false
-        for k in 0u64..e.peers[s].meta_asked.len() { if e.peers[s].meta_asked[k].0.to_u64() == p { asked = true } }
-        if asked { continue }
-        ht.wire.write_ut_metadata_request(mut e.peers[s].outbox, id, p.to_u32())
-        e.peers[s].meta_asked.push((p.to_u32(), now))
+    if e.torrents[i].meta.is_some() || size == 0u64 || id == 0u8 { return }
+    e.peers[s].meta_at = now
+    let k = e.meta_of(s, i) ?? {
+        if e.torrents[i].metas.len() >= 8u64 { return }
+        e.torrents[i].metas.push(MetaDownload {
+            size, owner: if e.torrents[i].meta_alone { e.peers[s].id } else { 0u64 }, got: Vec.filled<bool>((size + BLOCK - 1u64) / BLOCK, false),
+            got_count: 0u64, data: std.bytes.Bytes.zeroed(size), contributors: [],
+        })
+        e.torrents[i].metas.len() - 1u64
     }
+    for p in 0u64..e.torrents[i].metas[k].got.len() {
+        if !e.torrents[i].metas[k].got[p] { ht.wire.write_ut_metadata_request(mut e.peers[s].outbox, id, p.to_u32()) }
+    }
+}
+
+/// The metadata a peer's answers belong to: the size it named must match.
+fn Engine.meta_of(e: Engine, s: u64, i: u64) -> Option<u64> {
+    let owner = if e.torrents[i].meta_alone { e.peers[s].id } else { 0u64 }
+    for k in 0u64..e.torrents[i].metas.len() { if e.torrents[i].metas[k].size == e.peers[s].meta_size && e.torrents[i].metas[k].owner == owner { return .Some(k) } }
+    .None
 }
 
 fn Engine.metadata_message(mut e: Engine, s: u64, i: u64, data: [u8], now: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
@@ -732,27 +1035,31 @@ fn Engine.metadata_message(mut e: Engine, s: u64, i: u64, data: [u8], now: u64) 
         return true
     }
     if e.torrents[i].meta.is_some() { return true }
-    // A peer that has no metadata after all is of no use yet.
-    if m.msg_type == 2u8 { return false }
-    let total = e.peers[s].meta_buf.len()
-    let asked = e.peers[s].meta_asked.len()
-    e.peers[s].meta_asked.retain({ a => a.0 != m.piece })
-    if e.peers[s].meta_asked.len() == asked || p * BLOCK >= total { return false }
+    // One that has no metadata yet is asked again in a few seconds.
+    if m.msg_type == 2u8 { return true }
+    let k = e.meta_of(s, i) ?? return true
     let from = p * BLOCK
-    let len = std.num.min(BLOCK, total - from)
-    if data.len() - m.data_offset != len { return false }
-    for k in 0u64..len { e.peers[s].meta_buf[from + k] = data[m.data_offset + k] }
-    e.peers[s].meta_got[p] = true
-    for k in 0u64..e.peers[s].meta_got.len() {
-        if !e.peers[s].meta_got[k] {
-            e.request_metadata(s, i, now)
-            return true
-        }
+    let size = e.torrents[i].metas[k].size
+    if p >= e.torrents[i].metas[k].got.len() || data.len() - m.data_offset != std.num.min(BLOCK, size - from) { return false }
+    if e.torrents[i].metas[k].got[p] { return true }
+    e.torrents[i].metas[k].data.copy_from_slice(from, data, m.data_offset, data.len() - m.data_offset)
+    e.torrents[i].metas[k].got[p] = true
+    e.torrents[i].metas[k].got_count += 1u64
+    let id = e.peers[s].id
+    if !e.torrents[i].metas[k].contributors.contains(id) { e.torrents[i].metas[k].contributors.push(id) }
+    if e.torrents[i].metas[k].got_count < e.torrents[i].metas[k].got.len() { return true }
+    let alone = e.torrents[i].metas[k].contributors.len() == 1u64
+    let raw = std.bytes.Bytes.into_vec(std.mem.replace(mut e.torrents[i].metas[k].data, std.bytes.Bytes.new()))
+    if std.crypto.sha1(raw) == e.torrents[i].hash.bytes {
+        e.metadata_came(i, raw, now)
+        return true
     }
-    let raw = std.mem.replace(mut e.peers[s].meta_buf, [])
-    if std.crypto.sha1(raw) != e.torrents[i].hash.bytes { return false }
-    e.metadata_came(i, raw, now)
-    true
+    // Someone sent rubbish. With several senders nobody knows who, so from now on each peer's copy stands alone.
+    if !alone { e.torrents[i].meta_alone = true }
+    e.torrents[i].metas = []
+    let uid = e.torrents[i].uid
+    for o in 0u64..e.peers.len() { if e.peers[o].alive && e.peers[o].shaken && e.peers[o].torrent == uid && (o != s || !alone) { e.request_metadata(o, i, now) } }
+    !alone
 }
 
 /// A magnet link's torrent is known now.
@@ -772,6 +1079,8 @@ fn Engine.metadata_came(mut e: Engine, i: u64, raw: Vec<u8>, now: u64) needs { s
     }
     e.torrents[i].name = meta.name.clone()
     e.torrents[i].meta = .Some(move meta)
+    e.torrents[i].metas = []
+    e.torrents[i].meta_alone = false
     let uid = e.torrents[i].uid
     if private {
         // A private torrent's peers come from its own trackers only.

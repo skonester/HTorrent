@@ -449,10 +449,7 @@ fn Engine.turn_conns(mut e: Engine, now: u64) needs { std.sys.Fs, std.sys.Net, s
     for i in 0u64..e.torrents.len() {
         if !streaming && e.torrents[i].urgent.is_empty() { continue }
         let want = e.wanted_now(i)
-        if want != e.torrents[i].urgent {
-            e.torrents[i].urgent = move want
-            e.torrents[i].rev += 1u64
-        }
+        if want != e.torrents[i].urgent { e.set_urgent(i, move want) }
     }
 }
 

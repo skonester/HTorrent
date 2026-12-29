@@ -14,7 +14,9 @@ Modified for HTorrent by Skonester on 2026-12-28. HTorrent as a whole is license
 | src/wire.blood | wire.blood | Adapted code |
 | src/storage.blood | storage.blood | Adapted code |
 | src/util.blood | sys.blood | Adapted helper functions |
-| src/engine.blood, src/peers.blood | engine.blood | The one-loop design |
+| src/peers.blood | engine.blood | Adapted code: dialling, request windows, the piece scheduler, overdue blocks, seeking, broken pieces, metadata |
+| src/engine.blood | engine.blood | Adapted code: the loop and its timers |
+| src/dht.blood | engine.blood | Adapted code: how a DHT lookup walks the network |
 
 The app is built with Blood (Copyright (c) 2026 Anomaly, MIT) and contains parts of its standard library
 and `ui` and `zip` packages. See `licenses/Blood-LICENSE.txt`, `licenses/Blood-THIRD-PARTY-NOTICES.md` and

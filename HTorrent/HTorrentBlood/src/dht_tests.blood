@@ -1,0 +1,56 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0.
+/// DHT nodes talking to each other on this computer; nothing here uses the internet.
+namespace ht.dht
+
+/// Lets the nodes answer each other until `a`'s lookup ends; returns the peers it was told of.
+fn talk(mut a: Dht, mut b: Dht) -> Vec<Found> needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let found: Vec<Found> = []
+    let none: Vec<Found> = []
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    let end = ht.engine.mono_ms() + 8000u64
+    while ht.engine.mono_ms() < end {
+        let now = ht.engine.mono_ms()
+        a.tick(now)
+        for sock in [a.sock, a.sock6] {
+            loop {
+                let from = ht.net.recv_from(sock, mut buf) ?? break
+                a.receive(buf, from, now, mut found)
+            }
+        }
+        for sock in [b.sock, b.sock6] {
+            loop {
+                let from = ht.net.recv_from(sock, mut buf) ?? break
+                b.receive(buf, from, now, mut none)
+            }
+        }
+        let busy = false
+        for l in 0u64..a.lookups.len() { if a.lookups[l].torrent != 0u64 { busy = true } }
+        // The announcements go out as the lookup ends; give them a moment to arrive.
+        if !busy && a.pending.is_empty() { break }
+        std.tasks.sleep(std.time.millis(2i64)) ?? ()
+    }
+    found
+}
+
+test "a peer is announced and found over IPv4 and over IPv6" {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        for v6 in [false, true] {
+            let now = ht.engine.mono_ms()
+            let a = Dht.open("no-such-file", now)
+            let b = Dht.open("no-such-file", now)
+            let port = ht.net.port_of(if v6 { b.sock6 } else { b.sock })
+            let there = if v6 { ht.util.Addr { hi: 0u64, lo: 1u64, port, v6: true } } else { ht.util.Addr.v4(0x7f000001u32, port) }
+            let hash = std.crypto.sha1(b"made up")
+            // Asked before the router's name is known, the lookup waits for it.
+            assert a.find_peers(hash, 7u64, 4321u16, now)
+            a.bootstrap([there], now)
+            assert talk(mut a, mut b).is_empty()
+            assert a.find_peers(hash, 7u64, 4321u16, ht.engine.mono_ms())
+            let found = talk(mut a, mut b)
+            assert found.len() == 1u64
+            assert found[0u64].torrent == 7u64
+            assert found[0u64].addr == ht.util.Addr { port: 4321u16, ..there }
+            for sock in [a.sock, a.sock6, b.sock, b.sock6] { ht.net.close(sock) }
+        }
+    }
+}
