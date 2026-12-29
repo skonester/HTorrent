@@ -17,6 +17,7 @@ The user-facing description is in `README.md`, and Android specifics are in `and
 | `.../src/main/kotlin` | UI and app logic: `Main.kt`, `SearchWindow.kt`, `SettingsDialog.kt` (Swing tabs General/Torrents), `Indexers.kt` (Torznab list), `AppSettings.kt`, `TorrentEngine.kt` (bridge UI ↔ engine), `HttpApi`, `InstanceBridge.kt` |
 | `.../com/htorrent/engine` | The desktop's **own pure-Kotlin torrent engine**, adapted from rqbit: `Session`, `ManagedTorrent`, `Trackers`, `Dht`, `PeerConnection`, `LocalDiscovery`/UPnP, `IpBlocklist` |
 | `.../com/htorrent/search` | Search: `TorrentSearch.kt` (java.net.http), `Sources.kt` (Internet Archive and Torznab) |
+| `HTorrent/HTorrentBlood` | Native replacement for the desktop app, in Blood 0.0.26 (no Java). Work in progress on the `blood-desktop` branch; CI still releases the Compose app. It reads the same `~/.htorrent` files. It reuses the Compose folder's player, NSIS script and notices. |
 | `HTorrent/HTorrentCompose/launcher` | .NET 10 `HTorrent.exe` stub that starts the jpackage runtime. It also acts as the Chrome native-messaging host (`NativeHost.cs`). The extension's "Connected to HTorrent x.y.z" comes from this assembly's version. |
 | `HTorrent/HTorrentCompose/player` | HTorrentPlayer, an F# app (net10.0) built on InfiniFrame/WebView2 |
 | `HTorrent/HTorrentCompose/installer` | NSIS script |
@@ -51,6 +52,7 @@ Porting a feature between them means re-implementing it, not sharing code. The A
 4. `launcher/HTorrent.Launcher.csproj` and `player/HTorrentPlayer.fsproj`: Version, FileVersion and AssemblyVersion. Also `player/app.manifest`.
 5. The `/DVERSION=` comment in `installer/HTorrent.nsi`.
 6. Desktop engine: the peer ID in `engine/Session.kt` (`-HTxyz0-`) and the User-Agent in `engine/Trackers.kt`.
+7. Blood app: `package.blood`, `VERSION` in `src/util.blood` and `TITLE` in `src/main.blood`.
 
 Then search for the old version string to catch leftovers. Exclude `build/`, `bin/`, `obj/` and `node_modules`.
 
@@ -68,6 +70,8 @@ The local tools on this machine are installed with scoop. Typical locations:
 | --- | --- |
 | Desktop tests | `cd HTorrent/HTorrentCompose && ./gradlew test` (JDK 21) |
 | Desktop installer | `./gradlew packageInstaller` (needs JDK 21, .NET 10 SDK, makensis). Output: `build/installer/HTorrent-Setup-<version>.exe`. Takes about 2 minutes. |
+| Blood desktop app and installer | `powershell -ExecutionPolicy Bypass -File HTorrent/HTorrentBlood/build.ps1` (Blood in `%LOCALAPPDATA%\Programs\Blood`, .NET 10 SDK, makensis). Output: `HTorrentBlood/build/installer/HTorrent-Blood-Setup-<version>.exe` |
+| Blood desktop tests | `blood test` in `HTorrent/HTorrentBlood`. The `ht.engine` tests move small torrents between local engines. |
 | Android tests and APK | `gradle -p android --no-daemon testDebugUnitTest assembleDebug` with JDK 17 and **Gradle 8.11.1** (the Android project has no wrapper) |
 | Extension | `cd extension && node --test`, then `py scripts/build-extension.py` (output in `build/`) |
 | Native C++ | CI builds it with vcpkg and the NDK; you can't build it locally. To syntax-check, run `g++ -std=c++17 -fsyntax-only` against libtorrent 2.0.11 and Boost headers. |
@@ -77,6 +81,7 @@ Gotchas:
 - **The local APK has no torrent engine.** `libnexonic_torrent.so` exists only in CI builds, so on-device torrent testing needs the CI APK. Unit tests don't need it.
 - **Debug APK signing changes every run.** CI signs debug APKs with a fresh key each time, so an update over an existing install fails until the user uninstalls first. A committed debug keystore would fix this, but it was deliberately not done, because anyone could then sign updates.
 - **Don't launch the real desktop app for a smoke test.** `build/dist/HTorrent/HTorrent.exe` uses your real `~/.htorrent`, and the launcher registers the native host. Instead, run `build/dist/HTorrent/runtime/HTorrent.exe` with `JAVA_TOOL_OPTIONS=-Duser.home=<scratch dir>` under `timeout`. The bundled runtime has no java.exe.
+- **Smoke-testing the Blood app:** set `HTORRENT_HOME=<scratch dir>` and `HTORRENT_OFFLINE=1`, so it leaves the real `~/.htorrent` and the network alone.
 - **Translations fall back to English.** New Android UI strings can be English-only: `tr()` falls back to English, and `TranslationsTest` only checks keys that are in en.json.
 - **Android 12+ background limit.** Background jobs cannot start the foreground service. `DownloadService.start` wraps this in runCatching, so auto-added items begin when the app is next opened.
 
