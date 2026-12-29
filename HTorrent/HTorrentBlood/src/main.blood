@@ -53,12 +53,12 @@ fn shell(g: ht.gui.Gui, mut sh: ui.app.Shell<ht.gui.Win, ht.gui.Msg>) {
     sh.window_with(.Main, TITLE, spec(1164.0, 661.0, 640.0, 420.0))
     sh.on_close(.Quit)
     if g.search_open {
-        sh.window_with(.Search, "HTorrent - Search", spec(900.0, 600.0, 520.0, 300.0))
+        sh.window_with(.Search, ht.gui.SEARCH_TITLE, spec(900.0, 600.0, 520.0, 300.0))
         sh.on_close(.Cancel(.Search))
         sh.on_change({ i => if i.focused { .Focused(.Search) } else { .Nothing } })
     }
     if g.settings_open {
-        sh.window_with(.Settings, "HTorrent Settings", spec(470.0, 620.0, 470.0, 620.0))
+        sh.window_with(.Settings, "HTorrent Settings", spec(720.0, 520.0, 720.0, 520.0))
         sh.on_close(.Cancel(.Settings))
     }
     if g.indexers_open {
@@ -113,6 +113,12 @@ fn windows(app: ht.app.Handle) needs { ui.WindowHost, ht.os.Win, std.sys.Clock }
             match o {
                 .Engine(c) => app.engine.send(c.clone())
                 .App(d) => app.send(d.clone())
+                .Raise(title) => ht.os.Win.raise_window(title)
+                .Copy(text) => { let _ = ht.os.Win.copy_text(text) }
+                .Paste => {
+                    g.pasted(ht.os.clipboard())
+                    r.invalidate(.Search)
+                }
                 .Dialog { kind, title, text, ask } => asked.push(Asked { h: ht.os.dialog(kind, title, text), ask: ask.clone() })
             }
         }

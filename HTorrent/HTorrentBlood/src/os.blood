@@ -26,6 +26,7 @@ pub shareable extern service Win {
     fn dialog_take(h: u64, mut out: [u8]) -> u64 = "ht_dialog_take"
     fn toolbar_icon(index: i32, mut out: [u8]) -> i32 = "ht_toolbar_icon"
     fn copy_text(text: [u8]) -> i32 = "ht_copy_text"
+    fn paste_text(mut out: [u8]) -> u64 = "ht_paste_text"
     fn lock_file(path: [u8]) -> i32 = "ht_lock_file"
     fn start_app(exe: [u8], arg: [u8]) -> i32 = "ht_start_app"
     fn dns_start(host: [u8]) -> u64 = "ht_dns_start"
@@ -75,6 +76,13 @@ pub fn dialog_poll(h: u64) -> Option<Vec<str>> needs { Win } {
     let n = Win.dialog_take(h, mut raw.slice_mut(0u64, 262144u64))
     for line in ht.util.lines(std.text.from_utf8_lossy(raw[0u64..n])) { if !line.is_empty() { out.push(line.clone()) } }
     .Some(out)
+}
+
+/// The clipboard's text, up to 64 KiB; "" when it holds none.
+pub fn clipboard() -> str needs { Win } {
+    let raw = Vec.filled<u8>(65536u64, 0u8)
+    let n = Win.paste_text(mut raw.slice_mut(0u64, 65536u64))
+    std.text.from_utf8_lossy(raw[0u64..n])
 }
 
 pub struct HttpRequest {

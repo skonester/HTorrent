@@ -1,0 +1,127 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0.
+/// The mouse in HTorrent's windows, on made-up rows. Nothing here touches files, the network or a real window.
+namespace ht.gui
+
+fn made_up(id: str, name: str) -> ht.engine.Row {
+    ht.engine.Row {
+        id: id.clone(), name: name.clone(), status: .Stopped, progress: 0.0, down: 0u64, up: 0u64, down_speed: 0u64, up_speed: 0u64,
+        peers: 0u64, error: "", root: "C:\\x", ratio: 0.0, seeded_s: 0u64, magnet: "magnet:?xt=urn:btih:$id",
+    }
+}
+
+fn paint(g: Gui, mut v: ui.View<Msg>) { draw(.Main, g, mut v) }
+
+fn act(mut g: Gui, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on(mut g, move msg, mut cmds)
+    cmds
+}
+
+fn send(mut w: ui.Scene<Msg>, mut g: Gui, ev: ui.Input, button: ui.Button, at_ms: u64) {
+    let (drv, first) = ui.engine.InputDriver.begin_input_with_meta(mut w, ev, 1u64, ui.engine.InputMeta { button, time_ns: at_ms * 1000000u64 })
+    let pump = first
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                paint(g, mut w.draft)
+                pump = drv.after_draw(mut w)
+            }
+            .On { msg } => {
+                let sink = ui.dispatch_prepare(mut w)
+                let sink2 = act(mut g, move msg, move sink)
+                ui.dispatch_enqueue(mut w, move sink2)
+                pump = drv.after_on(mut w)
+            }
+        }
+    }
+    show(mut w, g)
+}
+
+fn show(mut w: ui.Scene<Msg>, g: Gui) {
+    let sh = ui.Window.headless(.Light)
+    w.invalidate()
+    let _ = w.step_with(g, mut sh, ui.OutlineText {}, paint)
+}
+
+fn click(mut w: ui.Scene<Msg>, mut g: Gui, x: f32, y: f32, button: ui.Button, at_ms: u64) {
+    send(mut w, mut g, .Down { x, y }, button, at_ms)
+    send(mut w, mut g, .Up { x, y }, button, at_ms + 40u64)
+}
+
+fn window(mut g: Gui, rows: u64) -> ui.Scene<Msg> {
+    for i in 0u64..rows { g.view.rows.push(made_up("id$i", "Row $i")) }
+    let w = ui.Scene.open<Msg>(4096, 1164.0, 661.0)
+    w.prefer(.Instant)
+    show(mut w, g)
+    w
+}
+
+// The first row is at y 93 to 115, the second at 115 to 137.
+
+test "a click selects a torrent, and a double click opens its files" {
+    let g = Gui {}
+    let w = window(mut g, 2u64)
+    click(mut w, mut g, 100.0, 126.0, .Left, 1000u64)
+    assert g.selected == "id1"
+    assert g.tab == .Overview
+    click(mut w, mut g, 100.0, 104.0, .Left, 3000u64)
+    assert g.selected == "id0"
+    click(mut w, mut g, 100.0, 104.0, .Left, 3150u64)
+    assert g.tab == .Files
+}
+
+test "the wheel scrolls the list" {
+    let g = Gui {}
+    let w = window(mut g, 100u64)
+    send(mut w, mut g, .Wheel { x: 200.0, y: 200.0, dx: 0.0, dy: 40.0, phase: .None, momentum_phase: .None, precise: false }, .Left, 1000u64)
+    assert g.scroll[slot(.Torrents)] == 3.0
+}
+
+fn typed(mut g: Gui, op: ui.FieldOperation, from: u64, to: u64, text: str) {
+    let dot = DOT.len()
+    g.key_dots.select(from * dot, to * dot)
+    g.type_key(ui.FieldChange { operation: op, selection: g.key_dots.selection, text: text.clone() })
+}
+
+test "the API key's field shows dots and keeps the key" {
+    let g = Gui {}
+    typed(mut g, .Paste, 0u64, 0u64, "abcé")
+    assert g.new_key == "abcé"
+    assert g.key_dots.value == "••••"
+    // Typing after the first character, then deleting on both sides of a caret, then replacing a range.
+    typed(mut g, .Type, 1u64, 1u64, "X")
+    assert g.new_key == "aXbcé"
+    typed(mut g, .Backspace, 3u64, 3u64, "")
+    assert g.new_key == "aXcé"
+    typed(mut g, .ForwardDelete, 0u64, 0u64, "")
+    assert g.new_key == "Xcé"
+    typed(mut g, .Paste, 1u64, 3u64, "12")
+    assert g.new_key == "X12"
+    assert g.key_dots.value == "•••"
+    assert g.key_dots.selection.caret == 3u64 * DOT.len()
+    typed(mut g, .Undo, 3u64, 3u64, "")
+    assert g.new_key == "X12"
+    typed(mut g, .Cut, 0u64, 3u64, "")
+    assert g.new_key == "" && g.key_dots.value == ""
+}
+
+test "indexers are marked one by one, with Ctrl and with Shift, and removed together" {
+    let g = Gui {}
+    for i in 0u64..5u64 { g.indexers.push(ht.settings.Indexer { id: "", name: "n$i", url: "http://x", key: "" }) }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut g, .PickIndexer { ix: 1u64, mods: ui.Mods {} }, mut cmds)
+    on(mut g, .PickIndexer { ix: 3u64, mods: ui.Mods { shift: true } }, mut cmds)
+    on(mut g, .PickIndexer { ix: 2u64, mods: ui.Mods { cmd: true } }, mut cmds)
+    on(mut g, .DropIndexer, mut cmds)
+    assert g.indexers.len() == 3u64
+    assert g.indexers[1].name == "n2" && g.indexers[2].name == "n4"
+    assert g.marked.is_empty()
+}
+
+test "an empty search keeps the chosen result" {
+    let g = Gui {}
+    g.hit = "x"
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut g, .Find, mut cmds)
+    assert g.hit == "x"
+}

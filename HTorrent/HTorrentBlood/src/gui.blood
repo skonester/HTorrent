@@ -31,19 +31,26 @@ pub enum Area { Torrents, Files, Trackers, Peers, Hits, Indexers }
 pub enum Menu {
     None
     All
+    /// A torrent's right-click menu; `Gui.menu_for` says whose.
     Row { x: f32, y: f32 }
     Category
+    /// The search box's right-click menu.
+    Query { x: f32, y: f32 }
 }
+
+/// What the search box's right-click menu does.
+@derive(Copy, Eq)
+pub enum Clip { Cut, Copy, Paste, All }
 
 @derive(Copy, Eq)
 pub enum Tool {
     AddTorrent, AddMagnet, Start, Pause, Stop, Remove, Files, Search, Settings, StartAll, PauseAll, StopAll, Recheck, OpenFolder, CopyMagnet, AddTrackers, Reannounce
 }
 
-/// The text fields of the dialogs and the search box.
+/// The plain text fields of the dialogs.
 @derive(Copy, Eq)
 pub enum Field {
-    Prompt, Query, Folder, Down, Up, Port, Ratio, Minutes, TrackerList, IpFilter, Watch, IndexerName, IndexerUrl, IndexerKey
+    Prompt, Folder, Down, Up, Port, Ratio, Minutes, TrackerList, IpFilter, Watch, IndexerName, IndexerUrl
 }
 
 @derive(Copy, Eq)
@@ -58,12 +65,18 @@ pub enum Msg {
     Pick(str)
     PickFiles(str)
     Context { id: str, x: f32, y: f32 }
+    /// An item of a torrent's right-click menu.
+    ForRow(Tool)
     Show(Tab)
     FileOn { ix: u64, on: bool }
     Play(u64)
     Scroll { area: Area, by: f32 }
     ScrollTo { area: Area, at: f32 }
     Find
+    Typed(ui.FieldChange)
+    KeyTyped(ui.FieldChange)
+    Clip(Clip)
+    ScrollSources(u64)
     InCategory(ht.search.Category)
     Source(u64)
     Sort(ht.search.Column)
@@ -71,7 +84,7 @@ pub enum Msg {
     Get(u64)
     Info
     EditIndexers
-    PickIndexer(u64)
+    PickIndexer { ix: u64, mods: ui.Mods }
     NewIndexer
     DropIndexer
     Edit { field: Field, text: str }
@@ -96,7 +109,14 @@ pub enum Out {
     Engine(ht.engine.Cmd)
     App(ht.app.Do)
     Dialog { kind: ht.os.Dialog, title: str, text: str, ask: Ask }
+    /// Brings the window with this title to the front.
+    Raise(str)
+    Copy(str)
+    /// The clipboard's text goes to `Gui.pasted`.
+    Paste
 }
+
+pub const SEARCH_TITLE: str = "HTorrent - Search"
 
 pub struct Gui {
     pub view: ht.engine.View = ht.engine.View {}
@@ -106,12 +126,15 @@ pub struct Gui {
     pub selected: str = ""
     pub tab: Tab = .Overview
     pub menu: Menu = .None
+    pub menu_for: str = ""
     pub scroll: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     pub out: Vec<Out> = []
     /// The window should read the engine and the board again.
     pub stale: bool = true
     pub search_open: bool = false
-    pub query: str = ""
+    pub query: ui.TextField = ui.TextField {}
+    /// The first thing shown of the line of sources, which scrolls sideways.
+    pub source_at: u64 = 0u64
     pub category: ht.search.Category = .All
     pub on: Vec<bool> = []
     pub names: Vec<str> = []
@@ -125,11 +148,15 @@ pub struct Gui {
     pub form: ht.settings.Form = ht.settings.Form {}
     pub indexers_open: bool = false
     pub indexers: Vec<ht.settings.Indexer> = []
-    pub indexer: u64 = 0u64
+    /// The marked indexers, and where a range marked with Shift starts.
+    pub marked: Vec<u64> = []
+    pub anchor: u64 = 0u64
     pub new_open: bool = false
     pub new_name: str = ""
     pub new_url: str = ""
     pub new_key: str = ""
+    /// The API key's field, which holds a dot for each character of `new_key`.
+    pub key_dots: ui.TextField = ui.TextField {}
     pub magnet_open: bool = false
     pub trackers_for: str = ""
     pub prompt: str = ""
@@ -243,9 +270,15 @@ pub fn on(mut g: Gui, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             g.select(id)
             g.tab = .Files
         }
+        // The torrent under the pointer is only selected once an item is chosen.
         .Context { id, x, y } => {
-            g.select(id)
+            g.menu_for = id
             g.menu = .Row { x, y }
+        }
+        .ForRow(tool) => {
+            g.menu = .None
+            g.select(g.menu_for.clone())
+            g.tool(tool)
         }
         .Show(tab) => g.tab = tab
         .FileOn { ix, on } => {
@@ -269,10 +302,29 @@ pub fn on(mut g: Gui, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .ScrollTo { area, at } => g.scroll[slot(area)] = at
         .Find => {
-            g.hit = ""
-            g.scroll[slot(.Hits)] = 0.0
-            g.out.push(.App(.Search { text: g.query.clone(), category: g.category, on: g.on.clone() }))
+            // An empty search only shows the hint again; the results stay.
+            if !g.query.value.trim().is_empty() {
+                g.hit = ""
+                g.scroll[slot(.Hits)] = 0.0
+            }
+            g.out.push(.App(.Search { text: g.query.value.clone(), category: g.category, on: g.on.clone() }))
         }
+        .Typed(change) => { let _ = g.query.apply_change(change) }
+        .KeyTyped(change) => g.type_key(change)
+        .Clip(what) => {
+            g.menu = .None
+            match what {
+                .Cut => {
+                    g.out.push(.Copy(g.query.selected()))
+                    let _ = g.query.cut()
+                }
+                .Copy => g.out.push(.Copy(g.query.selected()))
+                .Paste => g.out.push(.Paste)
+                .All => g.query.select_all()
+            }
+            cmds.focus(query_id())
+        }
+        .ScrollSources(at) => g.source_at = at
         .InCategory(c) => {
             g.menu = .None
             g.category = c
@@ -293,20 +345,26 @@ pub fn on(mut g: Gui, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Info => if g.chosen() is .Some(i) { g.out.push(.App(.Browse(g.hits[i].info.clone()))) }
         .EditIndexers => {
             g.indexers = g.board.indexers.clone()
-            g.indexer = 0u64
+            g.marked = []
+            g.anchor = 0u64
+            g.scroll[slot(.Indexers)] = 0.0
             g.indexers_open = true
         }
-        .PickIndexer(i) => g.indexer = i
+        .PickIndexer { ix, mods } => g.mark(ix, mods)
         .NewIndexer => {
             g.new_name = ""
             g.new_url = ""
             g.new_key = ""
+            g.key_dots = ui.TextField {}
             g.new_open = true
             g.fresh = .Some(.AddIndexer)
         }
-        .DropIndexer => if g.indexer < g.indexers.len() {
-            ht.util.drop_at(mut g.indexers, g.indexer)
-            g.indexer = std.num.min(g.indexer, ht.util.sat_sub(g.indexers.len(), 1u64))
+        .DropIndexer => {
+            let kept: Vec<ht.settings.Indexer> = []
+            for i in 0u64..g.indexers.len() { if !g.marked.contains(i) { kept.push(g.indexers[i].clone()) } }
+            g.indexers = kept
+            g.marked = []
+            g.anchor = 0u64
         }
         .Edit { field, text } => g.edit(field, text)
         .Flip(b) => match b {
@@ -324,7 +382,7 @@ pub fn on(mut g: Gui, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             g.fresh = .None
             let root = ui.key("root")
             cmds.focus(match w {
-                .Search => root.child("page").child("top").child("query")
+                .Search => query_id()
                 .AddIndexer => root.child("name")
                 _ => root.child("prompt")
             })
@@ -334,11 +392,79 @@ pub fn on(mut g: Gui, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     if !g.out.is_empty() { cmds.after(std.time.millis(70i64), .Tick) }
 }
 
+fn query_id() -> ui.Id { ui.key("root").child("page").child("top").child("query").child("field") }
+
+/// The clipboard's text for the search box.
+pub fn Gui.pasted(mut g: Gui, text: str) { let _ = g.query.paste(text) }
+
+const DOT: str = "•"
+
+/// Makes a change to the dots of the API key's field, and the same one to the key itself.
+fn Gui.type_key(mut g: Gui, change: ui.FieldChange) {
+    match change.operation {
+        // The older states only hold dots.
+        .Undo => return
+        .Redo => return
+        _ => {}
+    }
+    let old = g.key_dots.value.clone()
+    let from = change.selection.start()
+    let _ = g.key_dots.apply_change(change)
+    let now = g.key_dots.value.clone()
+    if now == old { return }
+    // What was typed is between the start of the change and the caret; around it there are only dots.
+    let caret = g.key_dots.selection.caret
+    let head = std.num.min(from, caret)
+    let chars = scalars(g.new_key)
+    let left = head / DOT.len()
+    let right = (now.len() - caret) / DOT.len()
+    let typed = scalars(now[head..caret])
+    let key = ""
+    for i in 0u64..std.num.min(left, chars.len()) { key = "$key${chars[i]}" }
+    for c in typed { key = "$key$c" }
+    for i in ht.util.sat_sub(chars.len(), right)..chars.len() { key = "$key${chars[i]}" }
+    g.new_key = key
+    let dots = ""
+    for _i in 0u64..(left + typed.len() + right) { dots = "$dots$DOT" }
+    g.key_dots.set(dots)
+    let at = (left + typed.len()) * DOT.len()
+    g.key_dots.select(at, at)
+}
+
+fn scalars(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = text
+    let from = 0u64
+    for i in 1u64..(b.len() + 1u64) {
+        if i < b.len() && (b[i] & 0xc0u8) == 0x80u8 { continue }
+        out.push(text[from..i].clone())
+        from = i
+    }
+    out
+}
+
+/// A click in the list of indexers: Ctrl adds or takes away one, Shift marks a range.
+fn Gui.mark(mut g: Gui, ix: u64, mods: ui.Mods) {
+    if mods.shift {
+        let lo = std.num.min(g.anchor, ix)
+        let hi = std.num.max(g.anchor, ix)
+        g.marked = []
+        for i in lo..(hi + 1u64) { g.marked.push(i) }
+        return
+    }
+    g.anchor = ix
+    if mods.cmd || mods.ctrl {
+        let rest: Vec<u64> = []
+        for m in g.marked { if m != ix { rest.push(m) } }
+        if rest.len() == g.marked.len() { rest.push(ix) }
+        g.marked = rest
+    } else { g.marked = [ix] }
+}
+
 pub fn Gui.edit(mut g: Gui, field: Field, text: str) {
     let t = text.clone()
     match field {
         .Prompt => g.prompt = t
-        .Query => g.query = t
         .Folder => g.form.folder = t
         .Down => g.form.down = t
         .Up => g.form.up = t
@@ -350,7 +476,6 @@ pub fn Gui.edit(mut g: Gui, field: Field, text: str) {
         .Watch => g.form.watch = t
         .IndexerName => g.new_name = t
         .IndexerUrl => g.new_url = t
-        .IndexerKey => g.new_key = t
     }
 }
 
@@ -359,7 +484,11 @@ fn Gui.close(mut g: Gui, w: Win) {
         .Main => {}
         .Search => {
             g.search_open = false
-            if g.menu == .Category { g.menu = .None }
+            match g.menu {
+                .Category => g.menu = .None
+                .Query { .. } => g.menu = .None
+                _ => {}
+            }
         }
         .Settings => g.settings_open = false
         .Indexers => {
@@ -379,8 +508,9 @@ fn Gui.ok(mut g: Gui, w: Win) {
     match w {
         .Magnet => if !g.prompt.trim().is_empty() { g.out.push(.App(.AddLink(g.prompt.clone()))) }
         .Trackers => {
+            // The public trackers added to every torrent don't count: the engine takes those as new ones too.
             let have: Vec<str> = []
-            for t in g.view.detail.trackers { have.push(t.url.clone()) }
+            if g.view.detail.id == g.trackers_for { for t in g.view.detail.trackers { if !t.added { have.push(t.url.clone()) } } }
             let urls: Vec<str> = []
             for u in ht.util.words(g.prompt) { if ht.util.is_tracker_url(u) && !have.contains(u) && !urls.contains(u) { urls.push(u.clone()) } }
             if g.prompt.trim().is_empty() {
@@ -410,7 +540,6 @@ fn Gui.ok(mut g: Gui, w: Win) {
             }
             let name = g.new_name.trim().clone()
             g.indexers.push(ht.settings.Indexer { id: "", name: if name.is_empty() { ht.settings.host_of(url) } else { name }, url, key: g.new_key.trim().clone() })
-            g.indexer = g.indexers.len() - 1u64
         }
         .Indexers => g.out.push(.App(.Indexers(g.indexers.clone())))
         _ => {}
@@ -427,7 +556,7 @@ fn Gui.tool(mut g: Gui, t: Tool) {
             g.magnet_open = true
             g.fresh = .Some(.Magnet)
         }
-        .Search => {
+        .Search => if g.search_open { g.out.push(.Raise(SEARCH_TITLE)) } else {
             g.search_open = true
             g.fresh = .Some(.Search)
         }
@@ -552,15 +681,6 @@ fn listing(mut v: ui.View<Msg>, area: Area, count: u64, row_h: f32, height: f32,
     let end = std.num.min(first + fits + 1u64, count)
     let clip = v.style(ui.Style { clip_children: true })
     v.row("list", ui.Box { h: ui.Sizing.fixed(height), style: clip }) { mut v =>
-        v.on_input_masked(ui.InputMask.of(.Wheel), { move ev => match ev.kind {
-            // Three rows for each notch of the wheel.
-            .Wheel { dy, precise, .. } => {
-                let by = if precise { dy / row_h } else if dy > 0.0 { 3.0 } else { -3.0 }
-                let from = std.num.min(scroll, last.to_f32())
-                .Send(Msg.ScrollTo { area, at: std.num.min(std.num.max(from + by, 0.0), last.to_f32()) })
-            }
-            _ => .Pass
-        } })
         v.col("rows", ui.Box { h: .Fill }) { mut v => for i in first..end { row(mut v, i) } }
         if last > 0u64 {
             let track = v.style(fill(0xf0f0f0u32))
@@ -578,32 +698,60 @@ fn listing(mut v: ui.View<Msg>, area: Area, count: u64, row_h: f32, height: f32,
             }
         }
     }
+    // `on_input` belongs to the element that was closed last, unlike `on_click`, which also works inside an open one.
+    v.on_input_masked(ui.InputMask.of(.Wheel), { move ev => match ev.kind {
+        // Three rows for each notch of the wheel.
+        .Wheel { dy, precise, .. } => {
+            let by = if precise { dy / row_h } else if dy > 0.0 { 3.0 } else { -3.0 }
+            let from = std.num.min(scroll, last.to_f32())
+            .Send(Msg.ScrollTo { area, at: std.num.min(std.num.max(from + by, 0.0), last.to_f32()) })
+        }
+        _ => .Pass
+    } })
 }
 
-/// Opens a menu's box at a place in the window, over a layer that closes it.
-fn menu_box(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, items: u64, body: |mut ui.View<Msg>| -> ()) {
-    let h = items.to_f32() * 26.0 + 10.0
-    let left = std.num.max(std.num.min(x, v.width() - w - 4.0), 0.0)
-    let top = std.num.max(std.num.min(y, v.height() - h - 4.0), 0.0)
+/// The measures of a kind of menu.
+@derive(Copy)
+struct Look { row: f32, font: f32, top: f32, back: u32, radius: f32 }
+
+const CONTEXT: Look = Look { row: 32.0, font: 14.0, top: 4.0, back: 0xffffffu32, radius: 0.0 }
+const DROP: Look = Look { row: 48.0, font: 16.0, top: 8.0, back: 0xf1f1f1u32, radius: 4.0 }
+const SLIM: Look = Look { row: 26.0, font: 12.0, top: 8.0, back: 0xf1f1f1u32, radius: 4.0 }
+
+struct Item { text: str, msg: Msg }
+
+/// Shows a menu at a place in the window, over a layer that closes it. It is as wide as its longest item.
+fn menu(mut v: ui.View<Msg>, x: f32, y: f32, look: Look, items: Vec<Item>) {
+    let font = ui.Font.sized(look.font, ui.FACE_REGULAR)
+    let w: f32 = 112.0
+    for i in items { w = std.num.max(w, v.measure_text(i.text, font) + 33.0) }
+    w = std.num.min(w, 280.0)
+    let h = items.len().to_f32() * look.row + 2.0 * look.top
+    let left = std.num.max(std.num.min(x, v.width() - w), 0.0)
+    let top = std.num.max(std.num.min(y, v.height() - h), 0.0)
     let layer = v.style(ui.Style { overlay: true, pad: ui.Insets { left, top }, bg: .Some(ui.Color.from_rgb(0u32, 0.0)) })
-    let sheet = v.style(ui.Style { bg: .Some(color(WHITE)), border: .Some(color(BORDER)), border_w: 1.0, shadow_blur: 8.0, shadow_dy: 2.0, shadow_alpha: 0.25, pad: ui.Insets.xy(1.0, 5.0) })
+    let sheet = v.style(ui.Style { bg: .Some(color(look.back)), radius: look.radius, shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: 0.3, pad: ui.Insets.xy(0.0, look.top) })
+    let hover = v.style(ui.Style { hover_bg: .Some(ui.Color.from_rgb(0u32, 0.04)), pressed_bg: .Some(ui.Color.from_rgb(0u32, 0.1)) })
+    let text = v.style(ui.Style { color: .Some(color(if look.back == WHITE { 0u32 } else { TEXT })), font })
     v.key(.Escape, ui.Mods {}, .Open(.None))
     v.stack("menu", ui.Box { h: .Fill, style: layer }) { mut v =>
-        v.on_input_masked(ui.InputMask.of(.Down), { move ev => .Send(Msg.Open(.None)) })
         v.col("sheet", ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(h), style: sheet }) { mut v =>
-            v.on_input_masked(ui.InputMask.of(.Down), { move ev => .Pass })
-            body(mut v)
+            for k in 0u64..items.len() {
+                v.row_ix(k, ui.Box { h: ui.Sizing.fixed(look.row), align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: hover }) { mut v =>
+                    v.on_click(items[k].msg.clone())
+                    v.text("t", items[k].text, text)
+                }
+            }
         }
+        // A click between the items doesn't close the menu.
+        v.on_input_masked(ui.InputMask.of(.Down), { move ev => .Take })
     }
+    v.on_input_masked(ui.InputMask.of(.Down), { move ev => .Send(Msg.Open(.None)) })
 }
 
-fn menu_item(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg) {
-    let st = v.style(ui.Style { hover_bg: .Some(color(0xe5f3ffu32)), pressed_bg: .Some(color(0xcce8ffu32)) })
-    let look = v.style(ink(TEXT))
-    let g = v.open_row(key, ui.Box { h: ui.Sizing.fixed(26.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: st })
-    v.on_input_masked(ui.InputMask.of(.Down), { move ev => .Send(msg.clone()) })
-    v.text("t", text, look)
-    v.end(move g)
+/// How wide `button` draws a button.
+fn button_w(mut v: ui.View<Msg>, text: str, icon: bool) -> f32 {
+    std.num.max(v.measure_text(text, ink(TEXT).font) + 16.0 + if icon { 26.0 } else { 0.0 }, 64.0)
 }
 
 // ---- The main window ----
@@ -663,26 +811,30 @@ fn draw_main(g: Gui, mut v: ui.View<Msg>) {
             status_bar(mut v, g.status_line())
         }
         match g.menu {
-            .None => {}
-            .Category => {}
-            // Under its button: the toolbar's widths up to there are always the same.
-            .All => menu_box(mut v, 700.0, 30.0, 130.0, 3u64) { mut v =>
-                menu_item(mut v, "a", "Start All", .Do(.StartAll))
-                menu_item(mut v, "b", "Pause All", .Do(.PauseAll))
-                menu_item(mut v, "c", "Stop All", .Do(.StopAll))
+            .All => {
+                // Under its button: past the seven buttons with icons, the gaps between them, and Search.
+                let x: f32 = 2.0 + 4.0 + 12.0 + 4.0 + 4.0 + 4.0 + 12.0 + 12.0 + 2.0
+                for t in ["Add Torrent", "Add Magnet", "Start", "Pause", "Stop", "Remove", "Files"] { x += button_w(mut v, t, !g.icons.is_empty()) }
+                x += button_w(mut v, "Search", false)
+                menu(mut v, x, 28.0, DROP, [
+                    Item { text: "Start All", msg: .Do(.StartAll) },
+                    Item { text: "Pause All", msg: .Do(.PauseAll) },
+                    Item { text: "Stop All", msg: .Do(.StopAll) },
+                ])
             }
-            .Row { x, y } => menu_box(mut v, x, y, 210.0, 10u64) { mut v =>
-                menu_item(mut v, "a", "Start", .Do(.Start))
-                menu_item(mut v, "b", "Pause", .Do(.Pause))
-                menu_item(mut v, "c", "Stop", .Do(.Stop))
-                menu_item(mut v, "d", "Recheck Files", .Do(.Recheck))
-                menu_item(mut v, "e", "Files", .Do(.Files))
-                menu_item(mut v, "f", "Open Download Folder", .Do(.OpenFolder))
-                menu_item(mut v, "g", "Copy Magnet Link", .Do(.CopyMagnet))
-                menu_item(mut v, "h", "Add Trackers...", .Do(.AddTrackers))
-                menu_item(mut v, "i", "Ask Trackers for More Peers", .Do(.Reannounce))
-                menu_item(mut v, "j", "Remove Torrent", .Do(.Remove))
-            }
+            .Row { x, y } => menu(mut v, x, y, CONTEXT, [
+                Item { text: "Start", msg: .ForRow(.Start) },
+                Item { text: "Pause", msg: .ForRow(.Pause) },
+                Item { text: "Stop", msg: .ForRow(.Stop) },
+                Item { text: "Recheck Files", msg: .ForRow(.Recheck) },
+                Item { text: "Files", msg: .ForRow(.Files) },
+                Item { text: "Open Download Folder", msg: .ForRow(.OpenFolder) },
+                Item { text: "Copy Magnet Link", msg: .ForRow(.CopyMagnet) },
+                Item { text: "Add Trackers...", msg: .ForRow(.AddTrackers) },
+                Item { text: "Ask Trackers for More Peers", msg: .ForRow(.Reannounce) },
+                Item { text: "Remove Torrent", msg: .ForRow(.Remove) },
+            ])
+            _ => {}
         }
     }
 }
@@ -713,12 +865,6 @@ fn draw_table(g: Gui, mut v: ui.View<Msg>) {
                 let r = g.view.rows[i].clone()
                 let back = v.style(fill(if r.id == g.selected { 0xdcebfau32 } else if i % 2u64 == 0u64 { WHITE } else { ODD }))
                 v.row_ix(i, ui.Box { h: ui.Sizing.fixed(22.0), align: .Center, style: back }) { mut v =>
-                    v.on_input_masked(ui.InputMask.of(.Down), { move ev => match ev.kind {
-                        .Down { button, clicks } => if button == .Right { .Send(Msg.Context { id: r.id.clone(), x: ev.rect.x + ev.x, y: ev.rect.y + ev.y }) }
-                            else if clicks == 2u32 { .Send(Msg.PickFiles(r.id.clone())) }
-                            else { .Send(Msg.Pick(r.id.clone())) }
-                        _ => .Pass
-                    } })
                     let look = ink(row_ink(r))
                     cell(mut v, "name", r.name, COLUMNS[0], look)
                     cell(mut v, "progress", "${ht.util.two_decimals(r.progress)}%", COLUMNS[1], look)
@@ -727,6 +873,12 @@ fn draw_table(g: Gui, mut v: ui.View<Msg>) {
                     cell(mut v, "status", status_text(r), COLUMNS[4], look)
                     cell(mut v, "peers", "${r.peers}", COLUMNS[5], look)
                 }
+                v.on_input_masked(ui.InputMask.of(.Down), { move ev => match ev.kind {
+                    .Down { button, clicks } => if button == .Right { .Send(Msg.Context { id: r.id.clone(), x: ev.rect.x + ev.x, y: ev.rect.y + ev.y }) }
+                        else if clicks == 2u32 { .Send(Msg.PickFiles(r.id.clone())) }
+                        else { .Send(Msg.Pick(r.id.clone())) }
+                    _ => .Pass
+                } })
             }
         }
     }
@@ -860,8 +1012,14 @@ fn draw_trackers(g: Gui, same: bool, wide: f32, mut v: ui.View<Msg>) {
 
 // ---- Dialogs and the search window ----
 
+/// An empty field shows its label as a hint; the dialogs' fields, which have labels beside them, leave it unseen.
+fn entry_look(empty: bool, hint: bool) -> ui.Style {
+    let shown = if !empty { color(TEXT) } else if hint { color(HINT) } else { ui.Color.from_rgb(TEXT, 0.0) }
+    ui.Style { bg: .Some(color(WHITE)), border: .Some(color(BORDER)), border_w: 1.0, color: .Some(shown), caret_ink: .Some(color(TEXT)), pad: ui.Insets.xy(6.0, 0.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) }
+}
+
 fn entry(mut v: ui.View<Msg>, field: Field, key: str, label: str, value: str) {
-    let st = v.style(ui.Style { bg: .Some(color(WHITE)), border: .Some(color(BORDER)), border_w: 1.0, color: .Some(color(TEXT)), pad: ui.Insets.xy(6.0, 0.0), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let st = v.style(entry_look(value.is_empty(), false))
     v.field(key, label, value, ui.FieldSpec { h: ui.Sizing.fixed(24.0), style: st }, { move text => Msg.Edit { field, text } })
 }
 
@@ -919,6 +1077,21 @@ fn check(mut v: ui.View<Msg>, key: str, text: str, on: bool, move msg: Msg) {
 
 fn label(mut v: ui.View<Msg>, key: str, text: str) { line(mut v, key, text, 600.0) }
 
+/// A line of the settings: the label in a column of its own, the field beside it.
+fn setting(mut v: ui.View<Msg>, key: str, text: str, column: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { h: ui.Sizing.fixed(26.0), gap: 8.0, align: .Center }) { mut v =>
+        v.row("label", ui.Box { w: ui.Sizing.fixed(column), align: .Center }) { mut v => line(mut v, "t", text, column) }
+        body(mut v)
+    }
+}
+
+/// The width of the column of labels: that of the longest one.
+fn label_column(mut v: ui.View<Msg>, labels: [str]) -> f32 {
+    let w: f32 = 0.0
+    for l in labels { w = std.num.max(w, v.measure_text(l, ink(TEXT).font)) }
+    w + 2.0
+}
+
 fn draw_settings(g: Gui, mut v: ui.View<Msg>) {
     let f = g.form.clone()
     sheet(mut v) { mut v =>
@@ -927,36 +1100,32 @@ fn draw_settings(g: Gui, mut v: ui.View<Msg>) {
             tab(mut v, "General", !g.torrents_tab, .SettingsTab(false))
             tab(mut v, "Torrents", g.torrents_tab, .SettingsTab(true))
         }
-        v.col("page", ui.Box { gap: 5.0, h: .Fill }) { mut v =>
-            if !g.torrents_tab {
-                label(mut v, "l1", "Download folder")
-                v.row("r1", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        if !g.torrents_tab {
+            // This tab has little on it, so it stands in the middle of the space the other one needs.
+            v.col("general", ui.Box { gap: 8.0, h: .Fill, justify: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                let c = label_column(mut v, ["Download folder", "Download limit (KiB/s, 0 = unlimited)", "Upload limit (KiB/s, 0 = unlimited)"])
+                setting(mut v, "s1", "Download folder", c) { mut v =>
                     entry(mut v, .Folder, "folder", "Download folder", f.folder)
                     plain(mut v, "browse", "Browse...", .BrowseFor(.Folder))
                 }
-                label(mut v, "l2", "Download limit (KiB/s, 0 = unlimited)")
-                entry(mut v, .Down, "down", "Download limit", f.down)
-                label(mut v, "l3", "Upload limit (KiB/s, 0 = unlimited)")
-                entry(mut v, .Up, "up", "Upload limit", f.up)
+                setting(mut v, "s2", "Download limit (KiB/s, 0 = unlimited)", c) { mut v => entry(mut v, .Down, "down", "Download limit", f.down) }
+                setting(mut v, "s3", "Upload limit (KiB/s, 0 = unlimited)", c) { mut v => entry(mut v, .Up, "up", "Upload limit", f.up) }
                 check(mut v, "start", "Start new torrents automatically", f.start_new, .Flip(.StartNew))
                 check(mut v, "resume", "Resume active torrents when HTorrent opens", f.resume, .Flip(.Resume))
-            } else {
-                label(mut v, "l1", "Incoming port (0 = random each launch)")
-                entry(mut v, .Port, "port", "Incoming port", f.port)
-                label(mut v, "l2", "Stop seeding at ratio (0 = keep seeding)")
-                entry(mut v, .Ratio, "ratio", "Stop seeding at ratio", f.ratio)
-                label(mut v, "l3", "Stop seeding after minutes (0 = keep seeding)")
-                entry(mut v, .Minutes, "minutes", "Stop seeding after minutes", f.minutes)
+            }
+        } else {
+            v.col("torrents", ui.Box { gap: 8.0, h: .Fill, justify: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                let c = label_column(mut v, ["Incoming port (0 = random each launch)", "Stop seeding at ratio (0 = keep seeding)", "Stop seeding after minutes (0 = keep seeding)"])
+                setting(mut v, "s1", "Incoming port (0 = random each launch)", c) { mut v => entry(mut v, .Port, "port", "Incoming port", f.port) }
+                setting(mut v, "s2", "Stop seeding at ratio (0 = keep seeding)", c) { mut v => entry(mut v, .Ratio, "ratio", "Stop seeding at ratio", f.ratio) }
+                setting(mut v, "s3", "Stop seeding after minutes (0 = keep seeding)", c) { mut v => entry(mut v, .Minutes, "minutes", "Stop seeding after minutes", f.minutes) }
                 hint(mut v, "h3", "Seeding stops at whichever limit comes first. Starting a torrent again after that keeps it seeding until you pause it.")
                 check(mut v, "public", "Add public trackers to public torrents (never to private ones)", f.public_trackers, .Flip(.PublicTrackers))
-                label(mut v, "l4", "Tracker list address (optional)")
-                entry(mut v, .TrackerList, "list", "Tracker list address", f.tracker_list)
+                setting(mut v, "s4", "Tracker list address (optional)", c) { mut v => entry(mut v, .TrackerList, "list", "Tracker list address", f.tracker_list) }
                 hint(mut v, "h4", "A plain-text list with one tracker per line, fetched once a day; for example ngosang/trackerslist on GitHub.")
-                label(mut v, "l5", "IP blocklist address (optional)")
-                entry(mut v, .IpFilter, "block", "IP blocklist address", f.ip_filter)
+                setting(mut v, "s5", "IP blocklist address (optional)", c) { mut v => entry(mut v, .IpFilter, "block", "IP blocklist address", f.ip_filter) }
                 hint(mut v, "h5", "Peers in the listed ranges are never connected. P2P, eMule .dat and CIDR lists work, plain or gzip/zip; fetched once a week.")
-                label(mut v, "l6", "Watch folder (optional)")
-                v.row("r6", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                setting(mut v, "s6", "Watch folder (optional)", c) { mut v =>
                     entry(mut v, .Watch, "watch", "Watch folder", f.watch)
                     plain(mut v, "browse", "Browse...", .BrowseFor(.Watch))
                 }
@@ -970,15 +1139,19 @@ fn draw_settings(g: Gui, mut v: ui.View<Msg>) {
 
 fn draw_indexers(g: Gui, mut v: ui.View<Msg>) {
     sheet(mut v) { mut v =>
-        hint(mut v, "intro", "Search your own indexers through Jackett or Prowlarr. Copy an indexer's Torznab feed address and the API key from their web page; HTorrent searches it next to the built-in sources.")
+        let look = v.style(ink(TEXT))
+        v.text_box("intro", "Search your own indexers through Jackett or Prowlarr. Copy an indexer's Torznab feed address and the API key from their web page; HTorrent searches it next to the built-in sources.", .Fill, .Hug, look)
         let frame = v.style(framed(WHITE))
         v.col("frame", ui.Box { h: ui.Sizing.fixed(180.0), pad: ui.Insets.all(1.0), style: frame }) { mut v =>
             listing(mut v, .Indexers, g.indexers.len(), 22.0, 178.0, g.scroll[slot(.Indexers)]) { mut v, i =>
-                let back = v.style(fill(if i == g.indexer { 0xcce4f7u32 } else { WHITE }))
+                let back = v.style(fill(if g.marked.contains(i) { 0xcce4f7u32 } else { WHITE }))
                 v.row_ix(i, ui.Box { h: ui.Sizing.fixed(22.0), align: .Center, pad: ui.Insets { left: 6.0 }, style: back }) { mut v =>
-                    v.on_click(.PickIndexer(i))
                     line(mut v, "t", "${g.indexers[i].name}  —  ${g.indexers[i].url}", 490.0)
                 }
+                v.on_input_masked(ui.InputMask.of(.Down), { move ev => match ev.kind {
+                    .Down { button, .. } => if button == .Left { .Send(Msg.PickIndexer { ix: i, mods: ev.mods }) } else { .Pass }
+                    _ => .Pass
+                } })
             }
         }
         v.row("tools", ui.Box { gap: 8.0, justify: .Center }) { mut v =>
@@ -997,7 +1170,8 @@ fn draw_new_indexer(g: Gui, mut v: ui.View<Msg>) {
         label(mut v, "l2", "Torznab address (from Jackett's or Prowlarr's indexer list)")
         entry(mut v, .IndexerUrl, "url", "Torznab address", g.new_url)
         label(mut v, "l3", "API key")
-        entry(mut v, .IndexerKey, "key", "API key", g.new_key)
+        let dots = v.style(entry_look(g.new_key.is_empty(), false))
+        v.text_field("key", "API key", g.key_dots, ui.FieldSpec { h: ui.Sizing.fixed(24.0), style: dots }, { move change => Msg.KeyTyped(move change) })
         v.spacer("space", .Fill, .Fill)
         finish(mut v, .AddIndexer)
     }
@@ -1017,34 +1191,22 @@ fn draw_search(g: Gui, mut v: ui.View<Msg>) {
     v.key(.Enter, ui.Mods {}, .Find)
     v.stack("root", ui.Box { h: .Fill, style: back }) { mut v =>
         v.col("page", ui.Box { h: .Fill }) { mut v =>
-            v.row("top", ui.Box { h: ui.Sizing.fixed(38.0), align: .Center, gap: 6.0, pad: ui.Insets { left: 12.0, right: 12.0, top: 6.0 } }) { mut v =>
-                entry(mut v, .Query, "query", "Search torrents...", g.query)
+            v.row("top", ui.Box { h: ui.Sizing.fixed(38.0), align: .Center, pad: ui.Insets { left: 12.0, right: 12.0, top: 6.0 } }) { mut v =>
+                let box = v.style(entry_look(g.query.value.is_empty(), true))
+                v.row("query", ui.Box { h: ui.Sizing.fixed(24.0) }) { mut v =>
+                    v.text_field("field", "Search torrents...", g.query, ui.FieldSpec { h: ui.Sizing.fixed(24.0), style: box }, { move change => Msg.Typed(move change) })
+                }
+                v.on_input_masked(ui.InputMask.of(.Down), { move ev => match ev.kind {
+                    .Down { button, .. } => if button == .Right { .Send(Msg.Open(.Query { x: ev.rect.x + ev.x, y: ev.rect.y + ev.y })) } else { .Pass }
+                    _ => .Pass
+                } })
+                gap(mut v, "g", 6.0)
                 small(mut v, "category", "Category: ${g.category.label()} ▾", true, .Open(.Category))
                 small(mut v, "find", if g.board.searching { "Searching..." } else { "Search" }, true, .Find)
             }
-            // Sources go on further lines when they don't fit on one.
-            let lines: Vec<Vec<u64>> = [[]]
-            let used = 60.0
-            for i in 0u64..g.board.sources.len() {
-                let w = v.measure_text(source_label(g, i), ink(TEXT).font) + 32.0
-                if used + w > wide && !lines[lines.len() - 1u64].is_empty() {
-                    lines.push([])
-                    used = 0.0
-                }
-                used += w
-                lines[lines.len() - 1u64].push(i)
-            }
-            if used + 150.0 > wide { lines.push([]) }
-            let look = v.style(ink(TEXT))
-            for k in 0u64..lines.len() {
-                v.row_at("sources", k, ui.Box { h: ui.Sizing.fixed(24.0), align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-                    if k == 0u64 { v.text("label", "Sources:", look) }
-                    for i in lines[k] { check(mut v, "s$i", source_label(g, i), i < g.on.len() && g.on[i], .Source(i)) }
-                    if k + 1u64 == lines.len() { small(mut v, "indexers", "Torznab Indexers...", true, .EditIndexers) }
-                }
-            }
-            let height = std.num.max(v.height() - 38.0 - 24.0 * lines.len().to_f32() - 6.0 - 30.0 - 22.0, 60.0)
-            v.row("table", ui.Box { h: ui.Sizing.fixed(height), pad: ui.Insets { left: 12.0, right: 12.0, top: 2.0 } }) { mut v => draw_hits(g, wide, height - 2.0, mut v) }
+            draw_sources(g, mut v)
+            let height = std.num.max(v.height() - 38.0 - 28.0 - 30.0 - 22.0, 60.0)
+            v.row("table", ui.Box { h: ui.Sizing.fixed(height), pad: ui.Insets.xy(12.0, 0.0) }) { mut v => draw_hits(g, wide, height, mut v) }
             v.row("tools", ui.Box { h: ui.Sizing.fixed(30.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
                 let gray = v.style(ink(HINT))
                 small(mut v, "get", "Download Selected", chosen.is_some(), .Get(chosen ?? 0u64))
@@ -1055,12 +1217,77 @@ fn draw_search(g: Gui, mut v: ui.View<Msg>) {
             v.spacer("space", .Fill, .Fill)
             status_bar(mut v, g.board.search_status)
         }
-        if g.menu == .Category {
-            menu_box(mut v, v.width() - 230.0, 34.0, 120.0, 12u64) { mut v =>
-                for c in ht.search.categories() { menu_item(mut v, c.label(), c.label(), .InCategory(c)) }
+        match g.menu {
+            .Category => {
+                let x = v.width() - 12.0 - button_w(mut v, if g.board.searching { "Searching..." } else { "Search" }, false) - button_w(mut v, "Category: ${g.category.label()} ▾", false)
+                let items: Vec<Item> = []
+                for c in ht.search.categories() { items.push(Item { text: c.label(), msg: .InCategory(c) }) }
+                menu(mut v, x, 33.0, SLIM, items)
             }
+            .Query { x, y } => {
+                let items: Vec<Item> = []
+                if !g.query.selection.is_empty() {
+                    items.push(Item { text: "Cut", msg: .Clip(.Cut) })
+                    items.push(Item { text: "Copy", msg: .Clip(.Copy) })
+                }
+                items.push(Item { text: "Paste", msg: .Clip(.Paste) })
+                if g.query.selected().len() < g.query.value.len() { items.push(Item { text: "Select All", msg: .Clip(.All) }) }
+                menu(mut v, x, y, CONTEXT, items)
+            }
+            _ => {}
         }
     }
+}
+
+/// The ticks for what to search, on one line. The wheel moves it sideways when it doesn't fit.
+fn draw_sources(g: Gui, mut v: ui.View<Msg>) {
+    let font = ink(TEXT).font
+    let n = g.board.sources.len()
+    // First "Sources:", then the sources, then the button.
+    let widths: Vec<f32> = [v.measure_text("Sources:", font) + 1.0]
+    for i in 0u64..n { widths.push(v.measure_text(source_label(g, i), font) + 29.0) }
+    widths.push(button_w(mut v, "Torznab Indexers...", false) + 1.0)
+    let room = v.width() - 24.0
+    let last = widths.len() - 1u64
+    let used = widths[last]
+    while last > 0u64 && used + widths[last - 1u64] <= room {
+        last -= 1u64
+        used += widths[last]
+    }
+    let first = std.num.min(g.source_at, last)
+    let clip = v.style(ui.Style { clip_children: true })
+    let look = v.style(ink(TEXT))
+    let all: f32 = 0.0
+    for i in first..widths.len() { all += widths[i] }
+    v.row("sources", ui.Box { h: ui.Sizing.fixed(28.0), pad: ui.Insets { left: 12.0, right: 12.0, bottom: 6.0 }, style: clip }) { mut v =>
+        // As wide as it needs to be: what doesn't fit is cut off, not squeezed.
+        v.row("line", ui.Box { w: ui.Sizing.fixed(all), h: .Fill, align: .Center }) { mut v =>
+            if first == 0u64 { v.row("label", ui.Box { w: ui.Sizing.fixed(widths[0]) }) { mut v => v.text("t", "Sources:", look) } }
+            for i in ht.util.sat_sub(first, 1u64)..n { source_tick(mut v, "s$i", source_label(g, i), widths[i + 1u64], i < g.on.len() && g.on[i], .Source(i)) }
+            small(mut v, "indexers", "Torznab Indexers...", true, .EditIndexers)
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel), { move ev => match ev.kind {
+        .Wheel { dx, dy, .. } => {
+            let by = if dy != 0.0 { dy } else { dx }
+            .Send(Msg.ScrollSources(if by > 0.0 { std.num.min(first + 1u64, last) } else { ht.util.sat_sub(first, 1u64) }))
+        }
+        _ => .Pass
+    } })
+}
+
+fn source_tick(mut v: ui.View<Msg>, key: str, text: str, w: f32, on: bool, move msg: Msg) {
+    let look = v.style(ink(TEXT))
+    let frame = v.style(ui.Style { bg: .Some(color(WHITE)), border: .Some(color(HEADER)), border_w: 1.0 })
+    let dot = v.style(fill(TEXT))
+    let hover = v.style(ui.Style { hover_bg: .Some(ui.Color.from_rgb(0u32, 0.04)), pressed_bg: .Some(ui.Color.from_rgb(0u32, 0.1)) })
+    let g = v.open_row(key, ui.Box { w: ui.Sizing.fixed(w), h: ui.Sizing.fixed(22.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: hover })
+    v.on_click(move msg)
+    v.row("box", ui.Box { w: ui.Sizing.fixed(12.0), h: ui.Sizing.fixed(12.0), align: .Center, justify: .Center, style: frame }) { mut v =>
+        if on { v.row("dot", ui.Box { w: ui.Sizing.fixed(6.0), h: ui.Sizing.fixed(6.0), style: dot }) { mut _v => {} } }
+    }
+    v.text("t", text, look)
+    v.end(move g)
 }
 
 fn source_label(g: Gui, i: u64) -> str {
@@ -1097,16 +1324,16 @@ fn draw_hits(g: Gui, wide: f32, height: f32, mut v: ui.View<Msg>) {
             let h = g.hits[i].clone()
             let back = v.style(fill(if hit_key(h) == g.hit { 0xcce4f7u32 } else if i % 2u64 == 0u64 { WHITE } else { ODD }))
             v.row_ix(i, ui.Box { h: ui.Sizing.fixed(22.0), align: .Center, style: back }) { mut v =>
-                v.on_input_masked(ui.InputMask.of(.Down), { move ev => match ev.kind {
-                    .Down { button, clicks } => if button != .Left { .Pass } else if clicks == 2u32 { .Send(Msg.Get(i)) } else { .Send(Msg.Hit(i)) }
-                    _ => .Pass
-                } })
                 cell(mut v, "name", h.title, width_of(cols, 0u64), ink(TEXT))
-                cell(mut v, "size", if h.size > 0i64 { ht.util.format_bytes(h.size.to_u64()) } else { "?" }, width_of(cols, 1u64), ink(TEXT))
+                cell(mut v, "size", if h.size >= 0i64 { ht.util.format_bytes(h.size.to_u64()) } else { "?" }, width_of(cols, 1u64), ink(TEXT))
                 cell(mut v, "seeds", number(h.seeds), width_of(cols, 2u64), ink(if h.seeds > 0i64 { GREEN } else { GRAY }))
                 cell(mut v, "peers", number(h.peers), width_of(cols, 3u64), ink(TEXT))
                 cell(mut v, "from", h.source, width_of(cols, 4u64), ink(HEADER))
             }
+            v.on_input_masked(ui.InputMask.of(.Down), { move ev => match ev.kind {
+                .Down { button, clicks } => if button != .Left { .Pass } else if clicks == 2u32 { .Send(Msg.Get(i)) } else { .Send(Msg.Hit(i)) }
+                _ => .Pass
+            } })
         }
     }
 }

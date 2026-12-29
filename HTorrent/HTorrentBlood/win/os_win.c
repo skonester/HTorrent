@@ -446,6 +446,19 @@ int32_t ht_copy_text(const uint8_t *text, size_t n) {
     return ok;
 }
 
+uint64_t ht_paste_text(uint8_t *out, size_t n) {
+    size_t got = 0;
+    if (!OpenClipboard(NULL)) return 0;
+    HANDLE mem = GetClipboardData(CF_UNICODETEXT);
+    const wchar_t *w = mem ? GlobalLock(mem) : NULL;
+    if (w) {
+        got = narrow(w, out, n);
+        GlobalUnlock(mem);
+    }
+    CloseClipboard();
+    return got;
+}
+
 /* Locks a file until this process ends, the way Java's FileChannel.tryLock does, so the old Java app and this one
  * never write the same session. 1: ours, 0: another HTorrent has it, -1: the file can't be opened. */
 int32_t ht_lock_file(const uint8_t *path, size_t n) {
