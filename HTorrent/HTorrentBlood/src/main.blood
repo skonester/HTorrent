@@ -20,7 +20,21 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
             ht.os.Win.message("Windows did not say where your user folder is.")
             return 1u8
         }
-        let dir = "$home\\.htorrent"
+        let roaming = if trial.is_empty() { std.sys.Env.var("APPDATA") ?? "" } else { "" }
+        let dir = if roaming.is_empty() { "$home\\AppData\\Roaming\\HTorrent" } else { "$roaming\\HTorrent" }
+        // Versions up to 2.0.0 kept everything in `.htorrent`.
+        let old = "$home\\.htorrent"
+        match ht.os.Win.adopt_folder(old, dir) {
+            1i32 => {}
+            0i32 => {
+                ht.os.Win.message("An older HTorrent is still running. Close it, then open HTorrent again.")
+                return 1u8
+            }
+            _ => {
+                ht.os.Win.message("Could not move HTorrent's settings from $old to $dir")
+                return 1u8
+            }
+        }
         match ht.bridge.claim(dir) {
             .Ours => {}
             .Taken => {
@@ -37,12 +51,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
         std.sys.Fs.make_dir_all("$dir\\logs") ?? ()
         ht.os.Win.errors_to("$dir\\logs\\htorrent-errors.log")
         if trial.is_empty() { ht.native.register(exe, "${std.sys.Env.var("LOCALAPPDATA") ?? home}\\HTorrent") }
-        ht.app.with_app(ht.app.Start { home, exe, args, online: std.sys.Env.var("HTORRENT_OFFLINE") is .None }, { app => windows(app) })
+        ht.app.with_app(ht.app.Start { home, dir, exe, args, online: std.sys.Env.var("HTORRENT_OFFLINE") is .None }, { app => windows(app) })
         0u8
     }
 }
 
-const TITLE: str = "HTorrent v2.0.0"
+const TITLE: str = "HTorrent v2.0.1"
 
 fn spec(w: f32, h: f32, min_w: f32, min_h: f32) -> ui.app.WindowSpec {
     ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size { w, h }, min: .Some(ui.Size { w: min_w, h: min_h }) }, theme: .Light }

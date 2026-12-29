@@ -247,8 +247,8 @@ test "the browser extension's messages" {
     }
     let a = ht.native.answer("")
     assert a.byte(0u64).to_u64() + 4u64 == a.len()
-    assert tail(a) == "{\"ok\":true,\"version\":\"2.0.0\"}"
-    assert tail(ht.native.answer("no")) == "{\"ok\":false,\"error\":\"no\",\"version\":\"2.0.0\"}"
+    assert tail(a) == "{\"ok\":true,\"version\":\"2.0.1\"}"
+    assert tail(ht.native.answer("no")) == "{\"ok\":false,\"error\":\"no\",\"version\":\"2.0.1\"}"
     assert ht.native.manifest("C:\\a\\HTorrent.exe").contains("\"path\": \"C:\\\\a\\\\HTorrent.exe\"")
 }
 
@@ -355,7 +355,7 @@ test "links, lists, the watch folder and search work against a local web server"
         defer std.sync.Shared.release_mutex(move stop)
         scope {
             let web = fork { serve(listener, pages, one, stop) }
-            ht.app.with_app(ht.app.Start { home: home.clone(), exe: "C:\\none\\HTorrent.exe", args: ["$home\\nothing.torrent"], online: false }, { h =>
+            ht.app.with_app(ht.app.Start { home: home.clone(), dir: "$home\\data", exe: "C:\\none\\HTorrent.exe", args: ["$home\\nothing.torrent"], online: false }, { h =>
                 let _ = wait_board(h, { b, v => v.ready })
                 let s = wait_board(h, { b, v => v.ready }).settings.clone()
                 s.folder = "$home\\got"
@@ -389,8 +389,33 @@ test "links, lists, the watch folder and search work against a local web server"
             std.tasks.Task.join_ok(move web)
         }
         ht.net.close(listener)
-        assert (std.sys.Fs.read_text("$home\\.htorrent\\watch-seen.txt") ?? "").contains("two.torrent|")
-        assert (std.sys.Fs.read_text("$home\\.htorrent\\tracker-list.txt") ?? "") == "udp://t.example:1/announce\nhttp://u.example/announce"
+        assert (std.sys.Fs.read_text("$home\\data\\watch-seen.txt") ?? "").contains("two.torrent|")
+        assert (std.sys.Fs.read_text("$home\\data\\tracker-list.txt") ?? "") == "udp://t.example:1/announce\nhttp://u.example/announce"
     }
     assert std.sync.Shared.with_mutex(notes, { mut n => n.clone() }) == "9 extra trackers for public torrents · 2 blocked address ranges/That link isn't a .torrent file/The torrent link answered HTTP 404/The torrent link redirected too many times/1 results Found it 4/3"
+}
+
+test "an older version's folder moves to its new place once" {
+    provide { ht.os.Win, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = "${std.sys.Env.var("TEMP") ?? "."}\\htorrent-blood-tests\\folder"
+        std.sys.Fs.remove_tree(root) ?? ()
+        let old = "$root\\.htorrent"
+        let new = "$root\\Roaming\\HTorrent"
+        std.sys.Fs.make_dir_all("$old\\session") ?? ()
+        std.sys.Fs.write("$old\\session\\list", b"le") ?? ()
+        std.sys.Fs.write("$old\\instance.lock", b"") ?? ()
+        assert ht.os.Win.adopt_folder(old, new) == 1i32
+        assert (std.sys.Fs.read_text("$new\\session\\list") ?? "") == "le"
+        assert ht.os.file_info("$old\\session\\list").is_none()
+        // What is at the new place wins.
+        std.sys.Fs.make_dir_all("$old\\session") ?? ()
+        std.sys.Fs.write("$old\\session\\list", b"other") ?? ()
+        assert ht.os.Win.adopt_folder(old, new) == 1i32
+        assert (std.sys.Fs.read_text("$new\\session\\list") ?? "") == "le"
+        // Not while an older version runs.
+        let third = "$root\\third"
+        assert ht.os.Win.lock_file("$old\\instance.lock") == 1i32
+        assert ht.os.Win.adopt_folder(old, third) == 0i32
+        assert ht.os.file_info("$third\\session\\list").is_none()
+    }
 }

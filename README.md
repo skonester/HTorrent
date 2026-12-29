@@ -113,14 +113,14 @@ What plays depends on the formats WebView2 supports. MP4 (H.264/AAC) and WebM wo
 | What | Where |
 | --- | --- |
 | Downloads | `Downloads\HTorrent` in your user folder. Change it in **Settings... → General**. |
-| Settings | `.htorrent\settings.properties` in your user folder |
-| Torrent list and resume data | `.htorrent\session` |
-| Torznab indexers, with their API keys | `.htorrent\torznab.properties` |
-| Downloaded tracker list and blocklist | `.htorrent\tracker-list.txt` and `.htorrent\ipfilter.txt` |
-| Error log | `.htorrent\logs\htorrent-errors.log`, created if a startup or background error occurs |
+| Settings | `%APPDATA%\HTorrent\settings.properties` |
+| Torrent list and resume data | `%APPDATA%\HTorrent\session` |
+| Torznab indexers, with their API keys | `%APPDATA%\HTorrent\torznab.properties` |
+| Downloaded tracker list and blocklist | `tracker-list.txt` and `ipfilter.txt` in `%APPDATA%\HTorrent` |
+| Error log | `%APPDATA%\HTorrent\logs\htorrent-errors.log`, created if a startup or background error occurs |
 | Player data | `%LOCALAPPDATA%\HTorrent\HTorrentPlayer` |
 
-Uninstalling HTorrent leaves these alone.
+Uninstalling HTorrent leaves these alone. Up to version 2.0.0 the settings were in `.htorrent` in your user folder; HTorrent moves them the first time a newer version starts.
 
 ## The Android app
 

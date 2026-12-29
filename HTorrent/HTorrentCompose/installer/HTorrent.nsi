@@ -1,5 +1,5 @@
 ; HTorrent Windows installer (NSIS 3). Built by `gradlew packageInstaller`, which passes:
-;   /DVERSION=2.0.0  /DSOURCE_DIR=<build/dist/HTorrent>  /DOUT_FILE=<setup exe path>
+;   /DVERSION=2.0.1  /DSOURCE_DIR=<build/dist/HTorrent>  /DOUT_FILE=<setup exe path>
 ; Installs the packageApp layout (HTorrent.exe launcher + runtime/) per machine.
 
 Unicode true
@@ -149,7 +149,7 @@ Section /o "Open .torrent files and magnet links" SecAssociations
   WriteRegStr HKLM "Software\RegisteredApplications" "${APP_NAME}" "${CAPABILITIES_KEY}"
 SectionEnd
 
-; Removes only what the installer put down. Downloads and ~\.htorrent session data are left alone.
+; Removes only what the installer put down. Downloads and the settings and torrent list in %APPDATA%\HTorrent are left alone.
 Section "Uninstall"
   !insertmacro WaitForAppExit
   SetShellVarContext all

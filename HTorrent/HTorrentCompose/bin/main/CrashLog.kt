@@ -5,7 +5,7 @@ import java.time.Instant
 
 /** Keeps first-run failures available when the Windows GUI launcher has no console. */
 internal object CrashLog {
-    val file: Path = Path.of(System.getProperty("user.home"), ".htorrent", "logs", "htorrent-errors.log")
+    val file: Path = DataFolder.path.resolve("logs").resolve("htorrent-errors.log")
 
     fun install() {
         val previous = Thread.getDefaultUncaughtExceptionHandler()

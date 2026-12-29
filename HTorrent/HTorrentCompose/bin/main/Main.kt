@@ -56,7 +56,6 @@ import androidx.compose.ui.window.rememberWindowState
 import java.awt.image.BufferedImage
 import java.io.File
 import java.nio.file.Path
-import java.nio.file.Paths
 import java.util.Locale
 import javax.imageio.ImageIO
 import javax.swing.JOptionPane
@@ -81,9 +80,14 @@ private val haliteToolbarImage: ImageBitmap? = runCatching {
 }.getOrNull()
 
 fun main(args: Array<String>) {
+    try { DataFolder.adopt(DataFolder.old, DataFolder.path) } catch (error: Exception) {
+        // Not in the error log: that would start the new folder before the old one moved there.
+        JOptionPane.showMessageDialog(null, error.message, "HTorrent", JOptionPane.ERROR_MESSAGE)
+        return
+    }
     CrashLog.install()
     val bridge = try {
-        InstanceBridge.open(Path.of(System.getProperty("user.home"), ".htorrent"), args.toList())
+        InstanceBridge.open(DataFolder.path, args.toList())
     } catch (error: Exception) {
         CrashLog.record("instance startup", error)
         JOptionPane.showMessageDialog(null, error.message, "HTorrent", JOptionPane.ERROR_MESSAGE)
@@ -92,7 +96,7 @@ fun main(args: Array<String>) {
     // Swing dialogs opened with a null parent (file pickers, prompts, errors) are owned by this shared frame.
     appIconImage?.let { image -> SwingUtilities.invokeLater { JOptionPane.getRootFrame().iconImage = image } }
     try { application {
-        val engine = remember { TorrentEngine(Paths.get(System.getProperty("user.home"), "Downloads", "HTorrent")) }
+        val engine = remember { TorrentEngine(DataFolder.home.resolve("Downloads").resolve("HTorrent")) }
         androidx.compose.runtime.DisposableEffect(engine) {
             engine.start()
             onDispose { engine.close() }
@@ -115,7 +119,7 @@ fun main(args: Array<String>) {
         var searchRaise by remember { mutableStateOf(0) }
         Window(
             onCloseRequest = ::exitApplication,
-            title = "HTorrent v2.0.0",
+            title = "HTorrent v2.0.1",
             icon = appIcon,
             state = rememberWindowState(width = 1180.dp, height = 700.dp)
         ) {

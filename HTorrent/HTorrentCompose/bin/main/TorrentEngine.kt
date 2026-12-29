@@ -33,7 +33,7 @@ internal data class TorrentDetail(val id: String, val files: List<TorrentFileDet
 internal class TorrentEngine(initialDownloadPath: Path) : AutoCloseable {
     private val itemsState = mutableStateListOf<TorrentRow>()
     val items: List<TorrentRow> get() = itemsState
-    private val home = Path.of(System.getProperty("user.home"), ".htorrent")
+    private val home = DataFolder.path
     private val settingsStore = SettingsStore(home.resolve("settings.properties"))
     var settings by mutableStateOf(settingsStore.load(initialDownloadPath)); private set
     var downloadPath by mutableStateOf(settings.downloadPath); private set

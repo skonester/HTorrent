@@ -421,4 +421,4 @@ pub fn stretch(mut v: Vec<u8>, len: u64) {
     while v.len() < len { v.push(0u8) }
 }
 
-pub const VERSION: str = "2.0.0"
+pub const VERSION: str = "2.0.1"

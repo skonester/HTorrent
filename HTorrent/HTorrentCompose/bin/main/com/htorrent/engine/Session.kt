@@ -14,7 +14,7 @@ data class TorrentSnapshot(val id: String, val name: String, val progress: Doubl
                            val ratio: Double = 0.0, val seededSeconds: Long = 0)
 
 class Session(val stateDirectory: Path, listenPort: Int = 0, private val enableDiscovery: Boolean = true) : AutoCloseable {
-    val peerId = "-HT2000-".toByteArray() + randomBytes(12)
+    val peerId = "-HT2010-".toByteArray() + randomBytes(12)
     // A fixed port keeps router forwarding working between launches; another program holding it means a random one.
     private val listener = if (listenPort == 0) ServerSocket(0) else runCatching { ServerSocket(listenPort) }.getOrElse { ServerSocket(0) }
     val port = listener.localPort

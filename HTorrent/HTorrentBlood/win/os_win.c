@@ -7,6 +7,7 @@
 #include <winhttp.h>
 #include <shellapi.h>
 #include <shobjidl.h>
+#include <shlobj.h>
 #include <iphlpapi.h>
 #include <io.h>
 #include <stdint.h>
@@ -457,6 +458,59 @@ uint64_t ht_paste_text(uint8_t *out, size_t n) {
     }
     CloseClipboard();
     return got;
+}
+
+static BOOL is_folder(const wchar_t *path) {
+    DWORD a = GetFileAttributesW(path);
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+/* A copy that is complete before it gets the final name; `from` stays. For when `to` is on another drive. */
+static BOOL copy_folder(const wchar_t *from, const wchar_t *to) {
+    wchar_t src[32768] = {0}, part[32768] = {0};
+    /* SHFileOperation takes lists, which end in two zeros. */
+    if (swprintf(src, 32767, L"%ls", from) <= 0 || swprintf(part, 32767, L"%ls.part", to) <= 0) return FALSE;
+    SHFILEOPSTRUCTW op = { .wFunc = FO_DELETE, .pFrom = part, .fFlags = FOF_NO_UI };
+    if (is_folder(part)) SHFileOperationW(&op);
+    op = (SHFILEOPSTRUCTW){ .wFunc = FO_COPY, .pFrom = src, .pTo = part, .fFlags = FOF_NO_UI };
+    return !is_folder(part) && !SHFileOperationW(&op) && !op.fAnyOperationsAborted && MoveFileExW(part, to, 0);
+}
+
+/* Moves an older version's folder to its new place, unless there is something there already.
+ * 1: nothing left to do, 0: a running HTorrent uses the old folder, -1: it can't be moved. */
+int32_t ht_adopt_folder(const uint8_t *from, size_t from_n, const uint8_t *to, size_t to_n) {
+    wchar_t *a = widen(from, from_n), *b = widen(to, to_n);
+    int32_t result = -1;
+    if (a && b) {
+        /* Only an empty folder goes. */
+        if (is_folder(a)) RemoveDirectoryW(b);
+        if (!is_folder(a) || is_folder(b)) result = 1;
+        else {
+            wchar_t lock[32768];
+            BOOL busy = FALSE;
+            if (swprintf(lock, 32768, L"%ls\\instance.lock", a) > 0) {
+                HANDLE f = CreateFileW(lock, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (f != INVALID_HANDLE_VALUE) {
+                    OVERLAPPED at = {0};
+                    busy = !LockFileEx(f, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 0xffffffff, 0x7fffffff, &at);
+                    CloseHandle(f);
+                }
+            }
+            if (busy) result = 0;
+            else {
+                wchar_t *cut = wcsrchr(b, L'\\');
+                if (cut) {
+                    *cut = 0;
+                    SHCreateDirectoryExW(NULL, b, NULL);
+                    *cut = L'\\';
+                }
+                result = MoveFileExW(a, b, 0) || copy_folder(a, b) ? 1 : -1;
+            }
+        }
+    }
+    free(a);
+    free(b);
+    return result;
 }
 
 /* Locks a file until this process ends, the way Java's FileChannel.tryLock does, so the old Java app and this one

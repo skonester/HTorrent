@@ -47,4 +47,22 @@ class MainTest {
             first.close()
         }
     }
+    @Test fun `an older version's folder moves to its new place once`() {
+        val root = Files.createTempDirectory("htorrent-folder")
+        val old = root.resolve(".htorrent"); val new = root.resolve("Roaming").resolve("HTorrent")
+        DataFolder.adopt(old, new)
+        assertTrue(Files.notExists(new))
+        Files.createDirectories(old.resolve("session"))
+        Files.writeString(old.resolve("session").resolve("session.bencode"), "le")
+        // Not while the older version runs.
+        InstanceBridge.open(old, emptyList())!!.use { assertFailsWith<IllegalStateException> { DataFolder.adopt(old, new) } }
+        assertTrue(Files.notExists(new))
+        DataFolder.adopt(old, new)
+        assertEquals("le", Files.readString(new.resolve("session").resolve("session.bencode")))
+        assertTrue(Files.notExists(old))
+        // What is at the new place wins.
+        Files.createDirectories(old)
+        DataFolder.adopt(old, new)
+        assertTrue(Files.exists(old) && Files.exists(new.resolve("session")))
+    }
 }

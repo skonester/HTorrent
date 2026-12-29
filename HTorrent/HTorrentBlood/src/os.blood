@@ -27,6 +27,7 @@ pub shareable extern service Win {
     fn toolbar_icon(index: i32, mut out: [u8]) -> i32 = "ht_toolbar_icon"
     fn copy_text(text: [u8]) -> i32 = "ht_copy_text"
     fn paste_text(mut out: [u8]) -> u64 = "ht_paste_text"
+    fn adopt_folder(from: [u8], to: [u8]) -> i32 = "ht_adopt_folder"
     fn lock_file(path: [u8]) -> i32 = "ht_lock_file"
     fn start_app(exe: [u8], arg: [u8]) -> i32 = "ht_start_app"
     fn dns_start(host: [u8]) -> u64 = "ht_dns_start"

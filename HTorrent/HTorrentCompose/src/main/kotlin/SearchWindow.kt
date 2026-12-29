@@ -72,7 +72,7 @@ private const val SearchHint = "Type a title and press Enter. An IMDb id (e.g. t
 /** Search state lives here, outside the window, so results survive closing and reopening it. Mutated on the Swing EDT only. */
 internal class SearchController(
     private val onDownload: (String) -> Unit,
-    private val indexers: IndexerStore = IndexerStore(java.nio.file.Path.of(System.getProperty("user.home"), ".htorrent", "torznab.properties")),
+    private val indexers: IndexerStore = IndexerStore(DataFolder.path.resolve("torznab.properties")),
 ) : AutoCloseable {
     private var search = TorrentSearch(defaultProviders(SearchHttp(), indexers.load()))
     private val resolver = Executors.newSingleThreadExecutor { task -> Thread(task, "htorrent-search-resolve").apply { isDaemon = true } }

@@ -1262,7 +1262,7 @@ pub fn Engine.open(s: Setup) -> Engine needs { std.sys.Fs, std.sys.Net, std.sys.
     let (listen6, _p6) = if s.online { ht.net.listen(ht.util.Addr { hi: 0u64, lo: 0u64, port, v6: true }, false) } else { (-1i32, 0u16) }
     let (api, api_port) = ht.net.listen(ht.util.Addr.v4(0x7f000001u32, 0u16), false)
     let peer_id: [u8; 20] = [0u8; 20]
-    let prefix = b"-HT2000-"
+    let prefix = b"-HT2010-"
     let rest = ht.dht.random(12u64)
     for k in 0u64..8u64 { peer_id[k] = prefix[k] }
     for k in 0u64..12u64 { peer_id[8u64 + k] = rest[k] }
