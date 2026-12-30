@@ -111,7 +111,7 @@ pub fn random(n: u64) -> Vec<u8> needs { std.sys.Random } {
     try { std.sys.Random.bytes(n)? } catch { _ => Vec.filled<u8>(n, 7u8) }
 }
 
-pub fn Dht.open(file: str, now: u64) -> Dht needs { std.sys.Fs, std.sys.Net, std.sys.Random } {
+pub fn Dht.open(file: str, w: ht.net.Way, now: u64) -> Dht needs { std.sys.Fs, std.sys.Net, std.sys.Random, ht.os.Win } {
     let id = ht.util.hash_at(random(20u64), 0u64)
     let seeds: Vec<ht.util.Addr> = []
     let raw = std.sys.Fs.read(file) ?? []
@@ -133,16 +133,24 @@ pub fn Dht.open(file: str, now: u64) -> Dht needs { std.sys.Fs, std.sys.Net, std
             }
         }
     }
-    let sock = ht.net.udp(false, 0u16)
-    let port = ht.net.port_of(sock)
-    // The same port for IPv6 when it is free, since peers are told only one.
-    let same = ht.net.udp(true, port)
-    let sock6 = if same >= 0i32 { same } else { ht.net.udp(true, 0u16) }
-    Dht {
-        id, sock, sock6, port, routers: [], greeted: false, nodes: [], pending: Map.new(), lookups: [], store: Map.new(), seeds: move seeds,
+    let d = Dht {
+        id, sock: -1i32, sock6: -1i32, port: 0u16, routers: [], greeted: false, nodes: [], pending: Map.new(), lookups: [], store: Map.new(), seeds: move seeds,
         secret: random(20u64), old_secret: random(20u64), rotated: now, serial: 1u32, next_lookup: 1u64,
         window: 0u64, window_sent: 0u64, maintained: now, file: file.clone(), want_bootstrap: true,
     }
+    d.reopen(w)
+    d
+}
+
+/// Opens the sockets, on the chosen network adapter if there is one. The old ones are the caller's to close.
+pub fn Dht.reopen(mut d: Dht, w: ht.net.Way) needs { std.sys.Net, ht.os.Win } {
+    d.sock = ht.net.udp(w, false, 0u16)
+    let port = ht.net.port_of(d.sock)
+    // The same port for IPv6 when it is free, since peers are told only one.
+    let same = ht.net.udp(w, true, port)
+    d.sock6 = if same >= 0i32 { same } else { ht.net.udp(w, true, 0u16) }
+    d.port = if d.sock >= 0i32 { port } else { ht.net.port_of(d.sock6) }
+    if d.nodes.is_empty() { d.want_bootstrap = true }
 }
 
 /// A node that does nothing, for tests and torrents without the network.
@@ -265,7 +273,9 @@ priv fn query(mut d: Dht, to: ht.util.Addr, method: str, args: [u8], before_id: 
     ht.bencode.push_str(mut m, method)
     m.push_str("1:t4:")
     m.push_u32_be(d.serial)
-    m.push_str("1:v4:HT201:y1:qe")
+    // The client is the four bytes "HT20", for 2.0. The 1 after it is the length of "y", not a part of the version.
+    m.push_str("1:v4:HT20")
+    m.push_str("1:y1:qe")
     let serial = d.serial
     if !send(mut d, to, m, now) { return false }
     d.pending.insert(serial, Query { addr: to, lookup, sent: now })

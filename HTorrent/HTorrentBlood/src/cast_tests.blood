@@ -1,0 +1,89 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0.
+/// What TVs say, read from made-up messages. Nothing here uses the network.
+namespace ht.cast
+
+fn put_name(mut b: std.bytes.Bytes, name: str) {
+    for part in name.split(".") {
+        b.push_byte(part.len().to_u8())
+        b.push_str(part)
+    }
+    b.push_byte(0u8)
+}
+
+fn put_record(mut b: std.bytes.Bytes, kind: u16, data: std.bytes.Bytes) {
+    b.push_u16_be(kind)
+    b.push_u16_be(1u16)
+    b.push_u32_be(120u32)
+    b.push_u16_be(data.len().to_u16())
+    b.push_bytes(data)
+}
+
+fn chromecast_answer() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for v in [0u16, 0x8400u16, 0u16, 1u16, 0u16, 2u16] { b.push_u16_be(v) }
+    put_name(mut b, SERVICE)
+    let owner = std.bytes.Bytes.new()
+    owner.push_byte(5u8)
+    owner.push_str("abc-1")
+    // A pointer to the service's name, which starts at 12.
+    owner.push_u16_be(0xc00cu16)
+    put_record(mut b, 12u16, owner)
+    b.push_bytes(owner)
+    let srv = std.bytes.Bytes.new()
+    for v in [0u16, 0u16, 8009u16] { srv.push_u16_be(v) }
+    put_name(mut srv, "abc-1.local")
+    put_record(mut b, 33u16, srv)
+    b.push_bytes(owner)
+    let txt = std.bytes.Bytes.new()
+    for t in ["id=1", "fn=Living Room", "md=Chromecast"] {
+        txt.push_byte(t.len().to_u8())
+        txt.push_str(t)
+    }
+    put_record(mut b, 16u16, txt)
+    b
+}
+
+test "a Chromecast's answer gives its name and port, and broken ones give nothing" {
+    let b = chromecast_answer()
+    assert read_mdns(b) == [("Living Room", 8009u16)]
+    // Cut anywhere, it is refused or only partly read, but never read past its end.
+    for n in 0u64..b.len() { assert read_mdns(b.view_range(0u64, n)).len() <= 1u64 }
+    // A question isn't an answer, and a name that points at itself ends.
+    assert read_mdns(mdns_question()).is_empty()
+    let loop_name = std.bytes.Bytes.new()
+    for v in [0u16, 0x8400u16, 1u16, 0u16, 0u16, 0u16, 0xc00cu16] { loop_name.push_u16_be(v) }
+    assert dns_name(loop_name, 12u64).is_none()
+}
+
+const DEVICE: str = "<root><device><friendlyName>TV &amp; Sound</friendlyName><serviceList><service><serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType><controlURL>/rc</controlURL></service><service><serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/av/control</controlURL></service></serviceList></device></root>"
+
+test "a DLNA screen is read from its description, and can't point elsewhere" {
+    let from = ht.util.Addr.v4(0xc0a80107u32, 1900u16)
+    assert location_of("HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.7:9197/dmr\r\nST: x\r\n\r\n") == .Some("http://192.168.1.7:9197/dmr")
+    let tv = read_screen(DEVICE, "http://192.168.1.7:9197/dmr", from) ?? Tv { id: "", name: "", kind: .Chromecast, ip: 0u32 }
+    assert tv.name == "TV & Sound" && tv.kind == .Dlna
+    assert tv.control == "http://192.168.1.7:9197/av/control"
+    assert tv.label() == "TV & Sound (DLNA)"
+    assert read_screen(DEVICE.replace("/av/control", "http://192.168.1.1/admin"), "http://192.168.1.7:9197/dmr", from).is_none()
+    assert read_screen("<root></root>", "http://192.168.1.7:9197/dmr", from).is_none()
+}
+
+test "messages to a Chromecast are packed and read back" {
+    let text = "{\"type\":\"PING\",\"long\":\"${"x".repeat(300u64)}\"}"
+    let b = pack("receiver-0", HEARTBEAT, text)
+    assert ht.util.read_u32_be(b, 0u64).to_u64() == b.len() - 4u64
+    let (from, channel, back) = unpack(b.view_range(4u64, b.len())) ?? ("", "", "")
+    assert from == "sender-0" && channel == HEARTBEAT && back == text
+    for n in 4u64..b.len() { let _ = unpack(b.view_range(4u64, n)) }
+    // A length past the end.
+    assert unpack(b"\x32\xff\x01a").is_none()
+}
+
+test "titles can't break out of the orders" {
+    let f = Film { url: "http://192.168.1.2:5/cast/k/film.mp4", title: "A \"B\" <C> & D", mime: "video/mp4", size: 7u64 }
+    assert describe(f).contains("<dc:title>A &quot;B&quot; &lt;C&gt; &amp; D</dc:title>")
+    let v = std.json.Value.parse(load_order(f, 3u64)) ?? std.json.Value.from_u64(0u64)
+    let media = v.get("media") ?? std.json.Value.from_u64(0u64)
+    assert ht.search.field(media, "contentId") == f.url
+    assert ht.search.field(media.get("metadata") ?? std.json.Value.from_u64(0u64), "title") == f.title
+}

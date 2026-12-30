@@ -46,50 +46,8 @@ jobs:
           fi
           echo "value=$VERSION" >> "$GITHUB_OUTPUT"
 
+  # The Windows app, in Blood. The runner image has the rest of what Blood needs: Clang, lld-link and the Windows SDK.
   desktop:
-    needs: version
-    runs-on: windows-latest
-    timeout-minutes: 60
-    defaults:
-      run:
-        shell: pwsh
-        working-directory: HTorrent/HTorrentCompose
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-java@v6
-        with:
-          distribution: temurin
-          java-version: '21'
-
-      - uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: '10.0.x'
-
-      - uses: gradle/actions/setup-gradle@v5
-
-      - name: Install NSIS
-        run: |
-          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
-            $nsisDir = "${env:ProgramFiles(x86)}\NSIS"
-            if (-not (Test-Path "$nsisDir\makensis.exe")) { choco install nsis -y --no-progress }
-            Add-Content $env:GITHUB_PATH $nsisDir
-          }
-
-      - name: Test
-        run: ./gradlew.bat test --console=plain
-
-      - name: Build installer
-        run: ./gradlew.bat packageInstaller --console=plain
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: release-desktop
-          path: HTorrent/HTorrentCompose/build/installer/HTorrent-Setup-${{ needs.version.outputs.value }}.exe
-          if-no-files-found: error
-
-  # The native Windows app, in Blood. The runner image has the rest of what Blood needs: Clang, lld-link and the Windows SDK.
-  desktop-native:
     needs: version
     runs-on: windows-latest
     timeout-minutes: 45
@@ -130,8 +88,8 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: release-desktop-native
-          path: HTorrent/HTorrentBlood/build/installer/HTorrent-Blood-Setup-${{ needs.version.outputs.value }}.exe
+          name: release-desktop
+          path: HTorrent/HTorrentBlood/build/installer/HTorrent-Setup-${{ needs.version.outputs.value }}.exe
           if-no-files-found: error
 
   extension:
@@ -276,7 +234,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [version, desktop, desktop-native, extension, android]
+    needs: [version, desktop, extension, android]
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -297,7 +255,6 @@ jobs:
         working-directory: release
         run: |
           test -s "HTorrent-Setup-$VERSION.exe"
-          test -s "HTorrent-Blood-Setup-$VERSION.exe"
           test -s "HTorrent-Extension-Chrome-$VERSION.zip"
           test -s "HTorrent-Android-$VERSION-debug.apk"
           sha256sum *.exe *.zip *.apk > SHA256SUMS.txt
@@ -318,7 +275,6 @@ jobs:
           name: HTorrent ${{ needs.version.outputs.value }}
           files: |
             release/HTorrent-Setup-${{ needs.version.outputs.value }}.exe
-            release/HTorrent-Blood-Setup-${{ needs.version.outputs.value }}.exe
             release/HTorrent-Extension-Chrome-${{ needs.version.outputs.value }}.zip
             release/HTorrent-Android-${{ needs.version.outputs.value }}-debug.apk
             release/SHA256SUMS.txt
@@ -326,3 +282,16 @@ jobs:
           overwrite_files: true
           make_latest: true
           generate_release_notes: true
+
+      # A release that is built again may still hold files this workflow no longer makes, such as version 2.0.1's
+      # HTorrent-Blood-Setup installer from when there were two Windows apps. Nothing in SHA256SUMS.txt covers those.
+      - name: Remove files that are not part of this build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "v$VERSION" --json assets --jq '.assets[].name' | while read -r name; do
+            if [[ ! -e "release/$name" ]]; then
+              echo "Removing $name"
+              gh release delete-asset "v$VERSION" "$name" --yes
+            fi
+          done

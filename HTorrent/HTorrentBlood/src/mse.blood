@@ -1,0 +1,335 @@
+// Adapted from btorrent's carrier/mse.blood and progress.blood (Copyright (c) 2026 nexxel). MIT License; see BTORRENT-NOTICE.md and
+// licenses/btorrent-LICENSE.txt. Modified for HTorrent by Skonester on 2026-12-30: its own error and option types, and without
+// the parts HTorrent does not use (connection policies and the table of torrents).
+// HTorrent as a whole is licensed under GPL-3.0.
+/// Protocol encryption (MSE): a key exchange before the peer protocol's own handshake, after which
+/// the stream goes on in RC4 or in the clear, whichever both sides allow.
+///
+///     A -> B  Ya, padding
+///     B -> A  Yb, padding
+///     A -> B  hash("req1", S), hash("req2", torrent) ^ hash("req3", S),
+///             RC4(8 zeros, ways offered, padding, first bytes of the peer protocol)
+///     B -> A  RC4(8 zeros, way chosen, padding), then the stream
+namespace ht.mse
+
+/// Ways to go on after the handshake: 1 in the clear, 2 in RC4, 3 either.
+@derive(Copy, Eq, Show)
+pub struct CryptoOptions { pub level: u32 = 3, pub prefer_rc4: bool = false }
+
+/// Why a handshake failed.
+@derive(Copy, Eq, Show)
+pub enum Code {
+    InvalidEncryptHandshake
+    InvalidEncryptionConstant
+    SyncHashNotFound
+    UnsupportedEncryptionModeSelected
+    UnsupportedEncryptionMode
+    InvalidPadSize
+    InvalidInfoHash
+}
+
+@derive(Copy, Eq, Show)
+pub struct Fault { pub code: Code }
+
+pub fn Fault.of(code: Code) -> Fault { Fault { code } }
+
+/// Where a handshake is after some bytes.
+@derive(Copy, Eq, Show)
+pub enum Progress {
+    /// Send what was written to `out`, then read more.
+    More
+    /// An encrypted incoming connection named its torrent by `skey(info_hash)`. Look it up and call `Mse.found`.
+    Torrent([u8; 20])
+    /// The connection is set up. What came after the handshake is in `plain`.
+    Done
+}
+
+/// The two RC4 streams of a connection that chose RC4.
+pub struct Cipher { priv sending: Rc4, priv receiving: Rc4 }
+
+/// Stands in for a cipher on a connection that has none.
+pub fn Cipher.none() -> Cipher { Cipher { sending: Rc4.new(b""), receiving: Rc4.new(b"") } }
+/// Encrypts bytes in place, in the order they are sent.
+pub fn Cipher.encrypt(mut c: Cipher, mut b: [u8]) { c.sending.apply(mut b) }
+/// Decrypts bytes in place, in the order they came.
+pub fn Cipher.decrypt(mut c: Cipher, mut b: [u8]) { c.receiving.apply(mut b) }
+
+@derive(Copy, Eq)
+priv enum Phase {
+    /// The peer's public key.
+    Key
+    /// The mark that ends the padding, whose length nobody says.
+    Mark
+    /// The torrent's name, on an incoming connection.
+    Name
+    /// The caller is looking up the torrent.
+    Lookup
+    /// The 8 zeros, on an incoming connection.
+    Zeros
+    /// What the peer offers or chose, and the length of more padding.
+    Ways
+    Padding(u64)
+    /// The start of the peer protocol, which is in RC4 whatever was chosen.
+    First(u64)
+    Finished
+}
+
+/// One handshake. `finish` turns it into the connection's `Cipher`.
+pub struct Mse {
+    priv phase: Phase
+    priv outgoing: bool
+    priv options: CryptoOptions
+    priv keys: Keys
+    priv torrent: [u8; 20]
+    priv secret: [u8; 96]
+    /// The bytes that end the padding: 20 on an incoming connection, 8 on an outgoing one.
+    priv mark: [u8; 20]
+    priv cipher: Cipher
+    priv rc4: bool
+    /// Lengths and contents of the padding, from the caller's random bytes.
+    priv noise: Rc4
+    /// The start of the peer protocol, waiting for the key.
+    priv first: Vec<u8>
+    /// Received and not yet understood, from `at`.
+    priv held: std.bytes.Bytes
+    priv at: u64
+}
+
+priv const MOST_PADDING: u64 = 512
+/// Most bytes of the peer protocol that may come inside the handshake: its own handshake.
+priv const MOST_FIRST: u64 = 68
+/// More than a peer can have to say before it hears which way was chosen.
+priv const MOST_WAITING: u64 = 4096
+
+priv fn hash3(word: str, a: [u8], b: [u8]) -> [u8; 20] {
+    let h = std.crypto.Sha1.new()
+    h.update(word)
+    h.update(a)
+    h.update(b)
+    h.finish()
+}
+
+/// What an encrypted incoming connection calls the torrent, in `Progress.Torrent`.
+pub fn skey(info_hash: [u8; 20]) -> [u8; 20] { hash3("req2", info_hash, b"") }
+
+priv fn Mse.new(keys: Keys, outgoing: bool, options: CryptoOptions, random: [u8; 20]) -> Mse {
+    let none = Rc4.new(b"")
+    Mse {
+        phase: .Key, outgoing, options, keys: keys.clone(), torrent: [0; 20], secret: [0; 96], mark: [0; 20],
+        cipher: Cipher { sending: none.clone(), receiving: none }, rc4: false, noise: Rc4.new(random), first: [], held: std.bytes.Bytes.new(), at: 0,
+    }
+}
+
+/// Opens an encrypted handshake for the torrent. `first` is the peer protocol's handshake, which
+/// goes along; `random` has to be unpredictable, and different from the secret in `keys`.
+pub fn Mse.start(keys: Keys, info_hash: [u8; 20], first: [u8], options: CryptoOptions, random: [u8; 20], mut out: std.bytes.Bytes) -> Mse {
+    let m = Mse.new(keys, true, options, random)
+    m.torrent = info_hash
+    m.first = first.to_vec()
+    out.push_bytes(m.keys.public)
+    let n = m.padding_length()
+    m.push_padding(n, mut out)
+    m
+}
+
+/// Answers an encrypted handshake. Feed it every byte received so far.
+pub fn Mse.accept(keys: Keys, options: CryptoOptions, random: [u8; 20]) -> Mse { Mse.new(keys, false, options, random) }
+
+priv fn Mse.padding_length(mut m: Mse) -> u64 {
+    let b: [u8; 4] = [0; 4]
+    m.noise.apply(mut b)
+    std.bytes.load_u32_le(b, 0).to_u64() % (MOST_PADDING + 1)
+}
+
+priv fn Mse.push_padding(mut m: Mse, n: u64, mut out: std.bytes.Bytes) {
+    let from = out.len()
+    out.resize(from + n, 0)
+    m.noise.apply(mut out.slice_mut(from, from + n))
+}
+
+/// Takes received bytes. Send what it writes to `out` even when it fails. `plain` gets the peer
+/// protocol's bytes, decrypted.
+pub fn Mse.feed(mut m: Mse, bytes: [u8], mut out: std.bytes.Bytes, mut plain: std.bytes.Bytes) -> Progress fails { Fault } {
+    if m.phase == .Finished {
+        let from = plain.len()
+        plain.push_bytes(bytes)
+        if m.rc4 { m.cipher.decrypt(mut plain.slice_mut(from, plain.len())) }
+        return .Done
+    }
+    m.held.push_bytes(bytes)
+    if m.phase == .Lookup {
+        if m.held.len() - m.at > MOST_WAITING { fail Fault.of(.InvalidEncryptHandshake) }
+        return .More
+    }
+    m.go_on(mut out, mut plain)?
+}
+
+/// The torrent `Progress.Torrent` asked for is this one.
+pub fn Mse.found(mut m: Mse, info_hash: [u8; 20], mut out: std.bytes.Bytes, mut plain: std.bytes.Bytes) -> Progress fails { Fault } {
+    if m.phase != .Lookup { return .More }
+    m.torrent = info_hash
+    m.cipher = keyed(m)
+    m.phase = .Zeros
+    m.go_on(mut out, mut plain)?
+}
+
+/// Why the connection closes when there is no such torrent.
+pub fn Mse.unknown() -> Fault { Fault.of(.InvalidInfoHash) }
+
+/// The cipher for the rest of the connection, or `None` when it goes on in the clear.
+pub fn Mse.finish(move m: Mse) -> Option<Cipher> { if m.rc4 { .Some(m.cipher) } else { .None } }
+
+priv fn keyed(m: Mse) -> Cipher {
+    let a = Rc4.new(hash3("keyA", m.secret, m.torrent))
+    let b = Rc4.new(hash3("keyB", m.secret, m.torrent))
+    a.discard()
+    b.discard()
+    if m.outgoing { Cipher { sending: a, receiving: b } } else { Cipher { sending: b, receiving: a } }
+}
+
+/// Decrypts the next `n` bytes where they are held and steps past them, if they are all here.
+/// Answers where they start.
+priv fn Mse.take(mut m: Mse, n: u64) -> Option<u64> {
+    if m.held.len() - m.at < n { return .None }
+    let from = m.at
+    m.at += n
+    m.cipher.receiving.apply(mut m.held.slice_mut(from, from + n))
+    .Some(from)
+}
+
+priv fn Mse.go_on(mut m: Mse, mut out: std.bytes.Bytes, mut plain: std.bytes.Bytes) -> Progress fails { Fault } {
+    loop {
+        match m.phase {
+            .Key => {
+                if m.held.len() < 96 { return .More }
+                let remote: [u8; 96] = [0; 96]
+                for i in 0u64..96 { remote[i] = m.held.byte(i) }
+                m.at = 96
+                if !m.outgoing {
+                    out.push_bytes(m.keys.public)
+                    let n = m.padding_length()
+                    m.push_padding(n, mut out)
+                }
+                let .Some(secret) = m.keys.shared(remote) else { fail Fault.of(.InvalidEncryptHandshake) }
+                m.secret = secret
+                if m.outgoing { m.offer(mut out) } else { m.mark = hash3("req1", secret, b"") }
+                m.phase = .Mark
+            },
+            .Mark => {
+                let size: u64 = if m.outgoing { 8 } else { 20 }
+                let end = m.held.len()
+                let last = if end > 96 + MOST_PADDING + size { 96 + MOST_PADDING + size } else { end }
+                let .Some(where) = find_mark(m.held.view_range(m.at, last), m.mark[..size]) else {
+                    if last - 96 >= MOST_PADDING + size {
+                        fail Fault.of(if m.outgoing { .InvalidEncryptionConstant } else { .SyncHashNotFound })
+                    }
+                    if last - m.at >= size { m.at = last - size + 1 }
+                    return .More
+                }
+                m.at += where + size
+                m.phase = if m.outgoing { .Ways } else { .Name }
+            },
+            .Name => {
+                if m.held.len() - m.at < 20 { return .More }
+                let mask = hash3("req3", m.secret, b"")
+                let name: [u8; 20] = [0; 20]
+                for i in 0u64..20 { name[i] = m.held.byte(m.at + i) ^ mask[i] }
+                m.at += 20
+                m.phase = .Lookup
+                return .Torrent(name)
+            },
+            .Zeros => {
+                let .Some(from) = m.take(8) else { return .More }
+                if std.bytes.load_u64_le(m.held, from) != 0 { fail Fault.of(.InvalidEncryptionConstant) }
+                m.phase = .Ways
+            },
+            .Ways => {
+                let .Some(from) = m.take(6) else { return .More }
+                let ways = std.bytes.load_u32_be(m.held, from) & m.options.level
+                if m.outgoing {
+                    if ways == 0 { fail Fault.of(.UnsupportedEncryptionModeSelected) }
+                    m.rc4 = ways == 2
+                } else {
+                    if ways == 0 { fail Fault.of(.UnsupportedEncryptionMode) }
+                    m.rc4 = ways == 2 || (ways == 3 && m.options.prefer_rc4)
+                    m.choose(mut out)
+                }
+                let n = std.bytes.load_u16_be(m.held, from + 4).to_u64()
+                if n > MOST_PADDING { fail Fault.of(.InvalidPadSize) }
+                m.phase = .Padding(n)
+            },
+            .Padding(n) => {
+                if m.outgoing {
+                    if m.take(n).is_none() { return .More }
+                    return m.settle(mut plain)
+                }
+                let .Some(from) = m.take(n + 2) else { return .More }
+                let first = std.bytes.load_u16_be(m.held, from + n).to_u64()
+                if first > MOST_FIRST { fail Fault.of(.InvalidEncryptHandshake) }
+                m.phase = .First(first)
+            },
+            .First(n) => {
+                let .Some(from) = m.take(n) else { return .More }
+                plain.push_bytes(m.held.view_range(from, from + n))
+                return m.settle(mut plain)
+            },
+            .Lookup => return .More,
+            .Finished => return .Done,
+        }
+    }
+}
+
+/// Everything still held belongs to the stream.
+priv fn Mse.settle(mut m: Mse, mut plain: std.bytes.Bytes) -> Progress {
+    m.phase = .Finished
+    let from = plain.len()
+    plain.push_bytes(m.held.view_range(m.at, m.held.len()))
+    if m.rc4 { m.cipher.decrypt(mut plain.slice_mut(from, plain.len())) }
+    m.held = std.bytes.Bytes.new()
+    m.at = 0
+    .Done
+}
+
+/// The outgoing side's second message, once it knows the secret.
+priv fn Mse.offer(mut m: Mse, mut out: std.bytes.Bytes) {
+    out.push_bytes(hash3("req1", m.secret, b""))
+    let name = skey(m.torrent)
+    let mask = hash3("req3", m.secret, b"")
+    for i in 0u64..20 { out.push_byte(name[i] ^ mask[i]) }
+    m.cipher = keyed(m)
+    let from = out.len()
+    out.push_u64_be(0)
+    out.push_u32_be(m.options.level)
+    let n = m.padding_length()
+    out.push_u16_be(n.to_u16())
+    m.push_padding(n, mut out)
+    out.push_u16_be(m.first.len().to_u16())
+    out.push_bytes(m.first)
+    m.cipher.encrypt(mut out.slice_mut(from, out.len()))
+    m.first = []
+    // The peer's answer starts with 8 zeros in its key stream.
+    let zeros: [u8; 8] = [0; 8]
+    m.cipher.receiving.apply(mut zeros)
+    for i in 0u64..8 { m.mark[i] = zeros[i] }
+}
+
+/// The incoming side's answer. The stream follows it directly.
+priv fn Mse.choose(mut m: Mse, mut out: std.bytes.Bytes) {
+    let from = out.len()
+    out.push_u64_be(0)
+    out.push_u32_be(if m.rc4 { 2 } else { 1 })
+    let n = m.padding_length()
+    out.push_u16_be(n.to_u16())
+    m.push_padding(n, mut out)
+    m.cipher.encrypt(mut out.slice_mut(from, out.len()))
+}
+
+priv fn find_mark(b: [u8], mark: [u8]) -> Option<u64> {
+    let n = mark.len()
+    let i: u64 = 0
+    while i + n <= b.len() {
+        if b[i] == mark[0] && b[i..i + n].eq(mark) { return .Some(i) }
+        i += 1
+    }
+    .None
+}

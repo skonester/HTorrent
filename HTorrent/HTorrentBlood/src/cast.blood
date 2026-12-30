@@ -1,0 +1,626 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0.
+/// Playing a torrent's file on a TV: finding the Chromecasts and DLNA screens on this network, and telling one to play an
+/// address. The engine serves the file itself (`Engine.answer_cast`), to that TV alone.
+namespace ht.cast
+
+@derive(Copy, Eq)
+pub enum Kind { Dlna, Chromecast }
+
+pub struct Tv {
+    pub id: str
+    pub name: str
+    pub kind: Kind
+    pub ip: u32
+    pub port: u16 = 0u16
+    /// Where a DLNA screen takes orders, and the exact name of that service.
+    pub control: str = ""
+    pub service: str = ""
+}
+
+pub fn Tv.label(t: Tv) -> str { "${t.name} (${match t.kind { .Dlna => "DLNA", .Chromecast => "Chromecast" }})" }
+
+/// What the TV should play.
+pub struct Film {
+    pub url: str
+    pub title: str
+    pub mime: str
+    pub size: u64
+}
+
+/// A TV can play this kind of file, going by its type.
+pub fn plays(mime: str) -> bool { mime.starts_with("video/") || mime.starts_with("audio/") || mime.starts_with("image/") }
+
+// ---- Finding TVs ----
+
+const SSDP: str = "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n"
+const SEARCH_MS: u64 = 6000u64
+
+pub struct Finder {
+    sock: i32
+    begun: u64
+    asked: u64
+    /// Descriptions of DLNA screens on their way.
+    pages: Vec<(u64, str, ht.util.Addr)>
+    seen: Vec<str>
+    pub tvs: Vec<Tv>
+}
+
+pub fn Finder.idle() -> Finder { Finder { sock: -1i32, begun: 0u64, asked: 0u64, pages: [], seen: [], tvs: [] } }
+
+pub fn Finder.busy(f: Finder) -> bool { f.sock >= 0i32 }
+
+/// Starts a search of a few seconds. The TVs of the last one stay until they answer again or it ends.
+pub fn Finder.start(mut f: Finder, now: u64) needs { std.sys.Net, ht.os.Win } {
+    if f.busy() { return }
+    // TVs are on the home network whatever the torrents go through.
+    f.sock = ht.net.udp(ht.net.Way {}, false, 0u16)
+    f.begun = now
+    f.asked = 0u64
+    f.pages = []
+    f.seen = []
+}
+
+pub fn Finder.stop(mut f: Finder) needs { std.sys.Net, ht.os.Win } {
+    for k in 0u64..f.pages.len() { ht.os.Win.http_free(f.pages[k].0) }
+    f.pages = []
+    ht.net.close(f.sock)
+    f.sock = -1i32
+}
+
+pub fn Finder.tick(mut f: Finder, now: u64) needs { std.sys.Net, ht.os.Win } {
+    if !f.busy() { return }
+    // Datagrams get lost, so everything is asked three times.
+    if f.asked < 3u64 && now >= f.begun + f.asked * 1000u64 {
+        f.asked += 1u64
+        ht.net.ask_all(f.sock, 0xeffffffau32, 1900u16, SSDP)
+        ht.net.ask_all(f.sock, 0xe00000fbu32, 5353u16, mdns_question())
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    for _n in 0u64..64u64 {
+        let from = ht.net.recv_from(f.sock, mut buf) ?? break
+        f.heard(buf, from)
+    }
+    let k = 0u64
+    while k < f.pages.len() {
+        let (h, url, from) = f.pages[k].clone()
+        let r = ht.os.http_poll(h) ?? {
+            k += 1u64
+            continue
+        }
+        ht.util.drop_at(mut f.pages, k)
+        if !r.ok() { continue }
+        if read_screen(std.text.from_utf8_lossy(r.body), url, from) is .Some(tv) { f.add(tv) }
+    }
+    if now < f.begun + SEARCH_MS { return }
+    f.stop()
+    let seen = f.seen.clone()
+    f.tvs.retain({ t => seen.contains(t.id) })
+}
+
+fn Finder.add(mut f: Finder, tv: Tv) {
+    f.seen.push(tv.id.clone())
+    for k in 0u64..f.tvs.len() {
+        if f.tvs[k].id == tv.id {
+            f.tvs[k] = tv.clone()
+            return
+        }
+    }
+    if f.tvs.len() < 24u64 { f.tvs.push(tv.clone()) }
+}
+
+fn Finder.heard(mut f: Finder, data: [u8], from: ht.util.Addr) needs { ht.os.Win } {
+    if from.v6 { return }
+    if from.port == 5353u16 {
+        for c in read_mdns(data) {
+            let ip = from.lo.to_u32()
+            f.add(Tv { id: "cast:${ht.util.format_ipv4(ip)}:${c.1}", name: c.0.clone(), kind: .Chromecast, ip, port: c.1 })
+        }
+        return
+    }
+    let url = location_of(std.text.from_utf8_lossy(data[0u64..std.num.min(data.len(), 8192u64)])) ?? return
+    // Only the device that answered may be asked.
+    if !ht.local.same_host(url, from) || f.pages.len() >= 24u64 { return }
+    for k in 0u64..f.pages.len() { if f.pages[k].1 == url { return } }
+    for t in f.tvs { if t.control.starts_with(site(url)) && f.seen.contains(t.id) { return } }
+    let h = ht.os.http_begin(ht.os.HttpRequest { url: url.clone(), timeout_ms: 3000i32, redirects: false, max: 1048576u64, reach: .Lan })
+    if h != 0u64 { f.pages.push((h, url, from)) }
+}
+
+priv fn site(url: str) -> str { ht.local.join_url(url, "/") }
+
+/// The address in a DLNA screen's answer to the search.
+fn location_of(text: str) -> Option<str> {
+    for row in ht.util.lines(text) { if ht.util.ascii_lower(row).starts_with("location:") { return .Some(row[9u64..row.len()].trim().clone()) } }
+    .None
+}
+
+/// The screen a device describes, if it can be told what to play.
+fn read_screen(xml: str, location: str, from: ht.util.Addr) -> Option<Tv> {
+    let base = ht.local.tag(xml, "URLBase") ?? ""
+    if base.is_empty() { base = location.clone() }
+    for block in xml.split("<service>") {
+        let service = ht.local.tag(block, "serviceType") ?? continue
+        if !service.contains(":service:AVTransport:") || service.contains("<") || service.contains("\"") { continue }
+        let control = ht.local.join_url(base, ht.local.tag(block, "controlURL") ?? continue)
+        if !ht.local.same_host(control, from) { continue }
+        let name = short(ht.markup.plain(ht.local.tag(xml, "friendlyName") ?? ""))
+        return .Some(Tv { id: "dlna:$control", name: if name.is_empty() { from.ip_text() } else { name }, kind: .Dlna, ip: from.lo.to_u32(), control, service })
+    }
+    .None
+}
+
+/// A name that fits a menu.
+fn short(name: str) -> str {
+    let out = ""
+    let n = 0u64
+    for c in ht.settings.codes(name) {
+        if c < 32u32 { continue }
+        if n >= 40u64 { return "$out…" }
+        let b = std.bytes.Bytes.new()
+        ht.settings.push_code(mut b, c)
+        out.push(std.bytes.Bytes.into_str_lossy(move b))
+        n += 1u64
+    }
+    out
+}
+
+const SERVICE: str = "_googlecast._tcp.local"
+
+/// "Who is a Chromecast?", to be answered to the port that asks.
+fn mdns_question() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(48u64)
+    for v in [0u16, 0u16, 1u16, 0u16, 0u16, 0u16] { b.push_u16_be(v) }
+    for part in SERVICE.split(".") {
+        b.push_byte(part.len().to_u8())
+        b.push_str(part)
+    }
+    b.push_byte(0u8)
+    b.push_u16_be(12u16)
+    b.push_u16_be(0x8001u16)
+    b
+}
+
+/// A name in a DNS message, and where the message goes on after it.
+fn dns_name(d: [u8], from: u64) -> Option<(str, u64)> {
+    let out = std.bytes.Bytes.new()
+    let at = from
+    let end = 0u64
+    for _hop in 0u64..128u64 {
+        if at >= d.len() { return .None }
+        let n = d[at].to_u64()
+        if n == 0u64 { return .Some((std.bytes.Bytes.into_str_lossy(move out), if end == 0u64 { at + 1u64 } else { end })) }
+        if n >= 192u64 {
+            // The rest of the name stands elsewhere.
+            if at + 2u64 > d.len() { return .None }
+            if end == 0u64 { end = at + 2u64 }
+            at = ((n & 63u64) << 8u64) | d[at + 1u64].to_u64()
+            continue
+        }
+        if n > 63u64 || at + 1u64 + n > d.len() { return .None }
+        if !out.is_empty() { out.push_byte('.') }
+        out.push_bytes(d[(at + 1u64)..(at + 1u64 + n)])
+        at += 1u64 + n
+    }
+    .None
+}
+
+/// The Chromecasts in an mDNS answer, as names and ports.
+fn read_mdns(d: [u8]) -> Vec<(str, u16)> {
+    let out: Vec<(str, u16)> = []
+    if d.len() < 12u64 || (d[2u64] & 0x80u8) == 0u8 { return out }
+    let at = 12u64
+    for _q in 0u64..ht.util.read_u16_be(d, 4u64).to_u64() {
+        let (_name, next) = dns_name(d, at) ?? return out
+        at = next + 4u64
+    }
+    let records = ht.util.read_u16_be(d, 6u64).to_u64() + ht.util.read_u16_be(d, 8u64).to_u64() + ht.util.read_u16_be(d, 10u64).to_u64()
+    let ports: Vec<(str, u16)> = []
+    let names: Vec<(str, str)> = []
+    for _r in 0u64..std.num.min(records, 256u64) {
+        let (name, next) = dns_name(d, at) ?? break
+        if next + 10u64 > d.len() { break }
+        let kind = ht.util.read_u16_be(d, next)
+        let len = ht.util.read_u16_be(d, next + 8u64).to_u64()
+        let from = next + 10u64
+        if from + len > d.len() { break }
+        at = from + len
+        if !ht.util.ascii_lower(name).ends_with(SERVICE) { continue }
+        if kind == 33u16 && len >= 7u64 { ports.push((name, ht.util.read_u16_be(d, from + 4u64))) }
+        else if kind == 16u16 {
+            let k = from
+            while k < from + len {
+                let n = d[k].to_u64()
+                if k + 1u64 + n > from + len { break }
+                let text = std.text.from_utf8_lossy(d[(k + 1u64)..(k + 1u64 + n)])
+                if text.starts_with("fn=") { names.push((name.clone(), text[3u64..text.len()].clone())) }
+                k += 1u64 + n
+            }
+        }
+    }
+    for p in ports {
+        if p.1 == 0u16 { continue }
+        let shown = "Chromecast"
+        for n in names { if n.0 == p.0 && !n.1.trim().is_empty() { shown = short(n.1) } }
+        out.push((shown, p.1))
+    }
+    out
+}
+
+// ---- Telling a TV what to play ----
+
+@derive(Copy, Eq)
+pub enum Stage {
+    /// On the way to playing.
+    Starting
+    Playing
+    Paused
+    /// The film ended, someone stopped it, or it failed (`Cast.error`).
+    Over
+}
+
+@derive(Copy, Eq)
+enum Ask { Nothing, Load, LoadPlain, Play, Pause, Stop, Look }
+
+pub struct Cast {
+    pub tv: Tv
+    pub film: Film
+    pub stage: Stage
+    pub error: str
+    begun: u64
+    /// DLNA: the order under way, the next one, and when to look what the screen does.
+    handle: u64
+    doing: Ask
+    next: Ask
+    look: u64
+    /// It played since it was last told to, so "stopped" is news.
+    ran: bool
+    /// Chromecast: the connection, what arrived, and the names of the player it runs.
+    tls: u64
+    inbox: std.bytes.Bytes
+    hello: bool
+    serial: u64
+    app: str
+    session: str
+    media: i64
+    beat: u64
+    heard: u64
+}
+
+pub fn Cast.start(tv: Tv, film: Film, now: u64) -> Cast needs { ht.os.Win } {
+    let c = Cast {
+        tv: tv.clone(), film: film.clone(), stage: .Starting, error: "", begun: now, handle: 0u64, doing: .Nothing, next: .Load, look: 0u64, ran: false,
+        tls: 0u64, inbox: std.bytes.Bytes.new(), hello: false, serial: 1u64, app: "", session: "", media: 0i64, beat: now, heard: now,
+    }
+    if tv.kind == .Chromecast {
+        c.tls = ht.os.Win.tls_start(tv.ip, tv.port.to_i32())
+        if c.tls == 0u64 { c.fail("Could not reach the TV") }
+    }
+    c
+}
+
+/// Lets go of the TV. What was already said to it still arrives.
+pub fn Cast.close(mut c: Cast) needs { ht.os.Win } {
+    if c.handle != 0u64 { ht.os.Win.http_free(c.handle) }
+    c.handle = 0u64
+    if c.tls != 0u64 { ht.os.Win.tls_free(c.tls) }
+    c.tls = 0u64
+}
+
+fn Cast.fail(mut c: Cast, why: str) {
+    if c.stage == .Over { return }
+    c.stage = .Over
+    c.error = why.clone()
+}
+
+pub fn Cast.pause(mut c: Cast) needs { ht.os.Win } {
+    if c.stage != .Playing && c.stage != .Paused { return }
+    let pause = c.stage == .Playing
+    if c.tv.kind == .Dlna { c.next = if pause { .Pause } else { .Play } }
+    else { c.media_order(if pause { "PAUSE" } else { "PLAY" }) }
+}
+
+pub fn Cast.stop(mut c: Cast) needs { ht.os.Win } {
+    if c.tv.kind == .Dlna {
+        c.next = .Stop
+        return
+    }
+    if c.media != 0i64 { c.media_order("STOP") }
+    if !c.app.is_empty() { c.say("receiver-0", RECEIVER, "{\"type\":\"STOP\",\"requestId\":${c.number()},\"sessionId\":${quoted(c.app)}}") }
+    c.stage = .Over
+}
+
+pub fn Cast.tick(mut c: Cast, now: u64) needs { ht.os.Win } {
+    if c.stage == .Over { return }
+    if c.tv.kind == .Dlna { c.tick_dlna(now) } else { c.tick_chromecast(now) }
+    if c.stage == .Starting && now > c.begun + 45000u64 { c.fail("The TV did not start playing") }
+}
+
+fn quoted(text: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(text.len() + 2u64)
+    ht.util.push_json_str(mut b, text)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+// ---- DLNA ----
+
+fn escape(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+const FEATURES: str = "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000"
+
+/// The headers DLNA screens expect with a file.
+pub fn dlna_headers() -> str { "transferMode.dlna.org: Streaming\r\ncontentFeatures.dlna.org: $FEATURES\r\n" }
+
+/// What a screen is told about the file.
+fn describe(f: Film) -> str {
+    let class = if f.mime.starts_with("audio/") { "audioItem.musicTrack" } else if f.mime.starts_with("image/") { "imageItem.photo" } else { "videoItem" }
+    "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\"><item id=\"0\" parentID=\"-1\" restricted=\"1\"><dc:title>${escape(f.title)}</dc:title><upnp:class>object.item.$class</upnp:class><res protocolInfo=\"http-get:*:${f.mime}:$FEATURES\" size=\"${f.size}\">${escape(f.url)}</res></item></DIDL-Lite>"
+}
+
+fn soap(service: str, action: str, args: str) -> str {
+    "<?xml version=\"1.0\" encoding=\"utf-8\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:$action xmlns:u=\"$service\"><InstanceID>0</InstanceID>$args</u:$action></s:Body></s:Envelope>"
+}
+
+fn Cast.order(mut c: Cast, ask: Ask) needs { ht.os.Win } {
+    let (action, args) = match ask {
+        .Load => ("SetAVTransportURI", "<CurrentURI>${escape(c.film.url)}</CurrentURI><CurrentURIMetaData>${escape(describe(c.film))}</CurrentURIMetaData>")
+        .LoadPlain => ("SetAVTransportURI", "<CurrentURI>${escape(c.film.url)}</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>")
+        .Play => ("Play", "<Speed>1</Speed>")
+        .Pause => ("Pause", "")
+        .Stop => ("Stop", "")
+        .Look => ("GetTransportInfo", "")
+        .Nothing => return
+    }
+    let body: [u8] = soap(c.tv.service, action, args)
+    c.doing = ask
+    c.handle = ht.os.http_begin(ht.os.HttpRequest {
+        url: c.tv.control.clone(), method: "POST", headers: "Content-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \"${c.tv.service}#$action\"\r\n", body: body.to_vec(),
+        // A screen may fetch the start of the film before it answers.
+        timeout_ms: if ask == .Look { 5000i32 } else { 20000i32 }, redirects: false, max: 262144u64, reach: .Lan,
+    })
+    if c.handle == 0u64 { c.fail("Could not reach the TV") }
+}
+
+fn Cast.tick_dlna(mut c: Cast, now: u64) needs { ht.os.Win } {
+    if c.handle == 0u64 {
+        if c.next == .Nothing && c.ran_or_playing() && now >= c.look { c.next = .Look }
+        let ask = c.next
+        c.next = .Nothing
+        c.order(ask)
+        return
+    }
+    let r = ht.os.http_poll(c.handle) ?? return
+    c.handle = 0u64
+    c.look = now + 3000u64
+    let did = c.doing
+    let text = std.text.from_utf8_lossy(r.body)
+    if !r.ok() {
+        let why = ht.local.tag(text, "errorDescription") ?? r.problem()
+        match did {
+            // Some screens take no description.
+            .Load => c.then(.LoadPlain)
+            .LoadPlain => c.fail("The TV can't play this file: $why")
+            .Play => if c.stage == .Starting { c.fail("The TV can't play this file: $why") }
+            .Stop => c.stage = .Over
+            .Look => if r.status == 0u64 { c.fail("The TV is gone") }
+            _ => {}
+        }
+        return
+    }
+    match did {
+        .Load => c.then(.Play)
+        .LoadPlain => c.then(.Play)
+        .Play => {
+            c.stage = .Playing
+            c.ran = false
+            c.begun = now
+        }
+        .Pause => c.stage = .Paused
+        .Stop => c.stage = .Over
+        .Look => c.saw(ht.local.tag(text, "CurrentTransportState") ?? "", now)
+        .Nothing => {}
+    }
+}
+
+/// The next order, unless the TV is to stop.
+fn Cast.then(mut c: Cast, ask: Ask) { if c.next != .Stop { c.next = ask } }
+
+fn Cast.ran_or_playing(c: Cast) -> bool { c.stage == .Playing || c.stage == .Paused }
+
+/// What a DLNA screen says it does.
+fn Cast.saw(mut c: Cast, state: str, now: u64) {
+    if state == "PLAYING" {
+        c.ran = true
+        c.stage = .Playing
+    } else if state == "PAUSED_PLAYBACK" { c.stage = .Paused }
+    else if state == "STOPPED" || state == "NO_MEDIA_PRESENT" {
+        // Just after "play" some still say so.
+        if c.ran { c.stage = .Over } else if now > c.begun + 30000u64 { c.fail("The TV can't play this file") }
+    }
+}
+
+// ---- Chromecast ----
+
+const RECEIVER: str = "urn:x-cast:com.google.cast.receiver"
+const CONNECTION: str = "urn:x-cast:com.google.cast.tp.connection"
+const HEARTBEAT: str = "urn:x-cast:com.google.cast.tp.heartbeat"
+const MEDIA: str = "urn:x-cast:com.google.cast.media"
+/// The player every Chromecast has.
+const PLAYER: str = "CC1AD845"
+
+fn push_varint(mut b: std.bytes.Bytes, v: u64) {
+    let left = v
+    while left >= 128u64 {
+        b.push_byte(((left & 127u64) | 128u64).to_u8())
+        left = left >> 7u64
+    }
+    b.push_byte(left.to_u8())
+}
+
+/// A message as the Chromecast's protocol packs it (`CastMessage`), after its length.
+fn pack(to: str, channel: str, text: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(text.len() + 128u64)
+    b.push_byte(8u8)
+    b.push_byte(0u8)
+    let fields = [(18u8, "sender-0"), (26u8, to.clone()), (34u8, channel.clone())]
+    for f in fields {
+        b.push_byte(f.0)
+        push_varint(mut b, f.1.len())
+        b.push_str(f.1)
+    }
+    b.push_byte(40u8)
+    b.push_byte(0u8)
+    b.push_byte(50u8)
+    push_varint(mut b, text.len())
+    b.push_str(text)
+    let out = std.bytes.Bytes.with_capacity(b.len() + 4u64)
+    out.push_u32_be(b.len().to_u32())
+    out.push_bytes(b)
+    out
+}
+
+fn varint(d: [u8], mut at: u64) -> Option<u64> {
+    let v = 0u64
+    for k in 0u64..9u64 {
+        if at >= d.len() { return .None }
+        let b = d[at].to_u64()
+        at += 1u64
+        v = v | ((b & 127u64) << (7u64 * k))
+        if b < 128u64 { return .Some(v) }
+    }
+    .None
+}
+
+/// Who a message is from, its channel and its text.
+fn unpack(d: [u8]) -> Option<(str, str, str)> {
+    let (from, channel, text) = ("", "", "")
+    let at = 0u64
+    while at < d.len() {
+        let key = varint(d, mut at) ?? return .None
+        let kind = key & 7u64
+        if kind == 0u64 {
+            let _ = varint(d, mut at) ?? return .None
+            continue
+        }
+        if kind != 2u64 { return .None }
+        let len = varint(d, mut at) ?? return .None
+        if len > d.len() - at { return .None }
+        let part = std.text.from_utf8_lossy(d[at..(at + len)])
+        at += len
+        let field = key >> 3u64
+        if field == 2u64 { from = part } else if field == 4u64 { channel = part } else if field == 6u64 { text = part }
+    }
+    .Some((from, channel, text))
+}
+
+fn Cast.say(c: Cast, to: str, channel: str, text: str) needs { ht.os.Win } {
+    if c.tls != 0u64 { let _ = ht.os.Win.tls_send(c.tls, pack(to, channel, text)) }
+}
+
+fn Cast.number(mut c: Cast) -> u64 {
+    c.serial += 1u64
+    c.serial
+}
+
+fn Cast.media_order(mut c: Cast, order: str) needs { ht.os.Win } {
+    let n = c.number()
+    c.say(c.session, MEDIA, "{\"type\":\"$order\",\"requestId\":$n,\"mediaSessionId\":${c.media}}")
+}
+
+fn load_order(f: Film, n: u64) -> str {
+    let kind = if f.mime.starts_with("audio/") { 3u64 } else if f.mime.starts_with("image/") { 4u64 } else { 0u64 }
+    "{\"type\":\"LOAD\",\"requestId\":$n,\"autoplay\":true,\"currentTime\":0,\"media\":{\"contentId\":${quoted(f.url)},\"streamType\":\"${if kind == 4u64 { "NONE" } else { "BUFFERED" }}\",\"contentType\":${quoted(f.mime)},\"metadata\":{\"metadataType\":$kind,\"title\":${quoted(f.title)}}}}"
+}
+
+fn Cast.tick_chromecast(mut c: Cast, now: u64) needs { ht.os.Win } {
+    let state = ht.os.Win.tls_state(c.tls)
+    if state == 0i32 { return }
+    let buf = Vec.filled<u8>(65536u64, 0u8)
+    loop {
+        let n = ht.os.Win.tls_recv(c.tls, mut buf.slice_mut(0u64, 65536u64))
+        if n == 0u64 { break }
+        c.inbox.push_bytes(buf[0u64..n])
+        c.heard = now
+    }
+    while c.inbox.len() >= 4u64 {
+        let len = ht.util.read_u32_be(c.inbox, 0u64).to_u64()
+        if len > 1048576u64 {
+            c.fail("The TV's answer makes no sense")
+            return
+        }
+        if c.inbox.len() < 4u64 + len { break }
+        let got = unpack(c.inbox.view_range(4u64, 4u64 + len))
+        c.inbox.consume(4u64 + len)
+        if got is .Some(m) { c.told(m.0, m.1, m.2) }
+        if c.stage == .Over { return }
+    }
+    if state < 0i32 {
+        c.fail(if c.hello { "The connection to the TV was closed" } else { "Could not connect to the TV" })
+        return
+    }
+    if !c.hello {
+        c.hello = true
+        c.say("receiver-0", CONNECTION, "{\"type\":\"CONNECT\"}")
+        let n = c.number()
+        c.say("receiver-0", RECEIVER, "{\"type\":\"LAUNCH\",\"requestId\":$n,\"appId\":\"$PLAYER\"}")
+    }
+    if now >= c.beat + 5000u64 {
+        c.beat = now
+        c.say("receiver-0", HEARTBEAT, "{\"type\":\"PING\"}")
+    }
+    if now > c.heard + 20000u64 { c.fail("The TV is gone") }
+}
+
+/// A message from the Chromecast.
+fn Cast.told(mut c: Cast, from: str, channel: str, text: str) needs { ht.os.Win } {
+    let v = std.json.Value.parse(text) ?? return
+    let kind = ht.search.field(v, "type")
+    if channel == HEARTBEAT {
+        if kind == "PING" { c.say(from, HEARTBEAT, "{\"type\":\"PONG\"}") }
+    } else if channel == CONNECTION {
+        if kind == "CLOSE" && !c.session.is_empty() && from == c.session { c.stage = .Over }
+    } else if channel == RECEIVER {
+        if kind == "LAUNCH_ERROR" { c.fail("The TV's player did not start") }
+        if kind == "RECEIVER_STATUS" { c.receiver(v) }
+    } else if channel == MEDIA && from == c.session {
+        if kind == "LOAD_FAILED" || kind == "LOAD_CANCELLED" || kind == "INVALID_REQUEST" && c.stage == .Starting { c.fail("The TV can't play this file. Chromecasts play MP4, WebM and MP3 files best.") }
+        if kind == "MEDIA_STATUS" { c.media_status(v) }
+    }
+}
+
+fn Cast.receiver(mut c: Cast, v: std.json.Value) needs { ht.os.Win } {
+    let status = v.get_view("status") ?? return
+    let session = ""
+    let app = ""
+    if status.get_view("applications") is .Some(apps) {
+        for k in 0u64..apps.len() {
+            let a = apps.at_view(k) ?? break
+            if ht.search.field(a, "appId") != PLAYER { continue }
+            session = ht.search.field(a, "transportId")
+            app = ht.search.field(a, "sessionId")
+        }
+    }
+    if c.session.is_empty() {
+        if session.is_empty() { return }
+        c.session = session
+        c.app = app
+        c.say(c.session, CONNECTION, "{\"type\":\"CONNECT\"}")
+        let n = c.number()
+        c.say(c.session, MEDIA, load_order(c.film, n))
+    // Another app took the screen.
+    } else if session != c.session { c.stage = .Over }
+}
+
+fn Cast.media_status(mut c: Cast, v: std.json.Value) {
+    let list = v.get_view("status") ?? return
+    let s = list.at_view(0u64) ?? return
+    let id = ht.search.number(s, "mediaSessionId")
+    if id > 0i64 { c.media = id }
+    let state = ht.search.field(s, "playerState")
+    if state == "PLAYING" || state == "BUFFERING" { c.stage = .Playing }
+    else if state == "PAUSED" { c.stage = .Paused }
+    else if state == "IDLE" {
+        let why = ht.search.field(s, "idleReason")
+        if why == "ERROR" { c.fail("The TV can't play this file. Chromecasts play MP4, WebM and MP3 files best.") }
+        else if why == "FINISHED" || why == "CANCELLED" || why == "INTERRUPTED" { c.stage = .Over }
+    }
+}

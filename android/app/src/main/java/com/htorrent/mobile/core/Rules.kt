@@ -118,7 +118,7 @@ enum class FileCategory(val label: String) {
             COMPRESSED to setOf("zip", "rar", "7z", "gz", "tgz", "bz2", "xz", "tar", "zst"),
             DOCUMENTS to setOf("pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "epub", "csv", "odt", "pages", "key", "numbers"),
             MUSIC to setOf("mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "aiff"),
-            VIDEO to setOf("mp4", "mkv", "mov", "avi", "webm", "m4v", "wmv", "flv", "ts", "3gp"),
+            VIDEO to setOf("mp4", "mkv", "mov", "avi", "webm", "m4v", "wmv", "flv", "ts", "3gp", "mpg", "mpeg", "m2ts", "mts", "ogv", "vob"),
             PROGRAMS to setOf("dmg", "pkg", "app", "exe", "msi", "deb", "rpm", "apk", "iso", "img", "xapk", "apks"),
             IMAGES to setOf("jpg", "jpeg", "png", "gif", "webp", "heic", "svg", "tiff", "bmp", "raw", "avif"),
         )
@@ -127,6 +127,34 @@ enum class FileCategory(val label: String) {
             val ext = FileNames.extensionOf(fileName)
             return map.entries.firstOrNull { ext in it.value }?.key ?: OTHER
         }
+    }
+}
+
+/** Finished files and the phone's other apps. */
+object Opening {
+    /** The file a finished torrent is about, by (path, size): the largest video, else the largest song, else the largest file. -1 for none. */
+    fun main(files: List<Pair<String, Long>>): Int {
+        for (kind in listOf(FileCategory.VIDEO, FileCategory.MUSIC, null)) {
+            val best = files.indices.filter { kind == null || FileCategory.of(files[it].first) == kind }.maxByOrNull { files[it].second }
+            if (best != null) return best
+        }
+        return -1
+    }
+
+    /**
+     * The type Android picks an app by. [known] is what the system says about the file; the name decides when that is
+     * missing or misleading, so every video reaches the video players.
+     */
+    fun mimeType(fileName: String, known: String?): String {
+        val type = known?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
+            ?.takeIf { it.contains('/') && it != "application/octet-stream" && !it.startsWith("*") }
+        val family = when (FileCategory.of(fileName)) {
+            FileCategory.VIDEO -> "video/"
+            FileCategory.MUSIC -> "audio/"
+            FileCategory.IMAGES -> "image/"
+            else -> null
+        }
+        return if (family == null) type ?: "*/*" else type?.takeIf { it.startsWith(family) } ?: "$family*"
     }
 }
 

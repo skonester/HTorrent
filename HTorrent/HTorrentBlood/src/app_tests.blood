@@ -38,10 +38,12 @@ test "settings survive a save, and bad values fall back" {
         std.sys.Fs.make_dir_all(dir) ?? ()
         let s = ht.settings.Settings {
             folder: "D:\\Größe", down_kib: 5u64, start_new: false, port: 6881u64, ratio: 1.25, minutes: 90u64, tracker_list: "https://x.example/a?b=c", watch: "C:\\in",
+            player: "C:\\Program Files\\vlc.exe", ahead_mib: 64u64, crypt: .Require, dht: false, lsd: false, pex: false, upnp: false,
+            peers_each: 40u64, peers_total: 120u64, connect_s: 7u64, downloads: 3u64, seeds: 2u64, slots: 4u64, adapter: "Wi-Fi 2 (Büro)", web_seeds: false,
         }
         assert ht.settings.save("$dir\\a.properties", s)
         assert ht.settings.load("$dir\\a.properties", "C:\\d", 0u64) == s
-        std.sys.Fs.write("$dir\\b.properties", bytes_of("downloadPath=\nlistenPort=80\nseedRatio=-1\nuploadLimitKiB=x\nresumeOnLaunch=maybe\ntrackerListUrl=ftp://x\n")) ?? ()
+        std.sys.Fs.write("$dir\\b.properties", bytes_of("downloadPath=\nlistenPort=80\nseedRatio=-1\nuploadLimitKiB=x\nresumeOnLaunch=maybe\ntrackerListUrl=ftp://x\nencryption=x\npeersPerTorrent=0\nplayerPath=C\\:\\\\a.bat\n")) ?? ()
         let b = ht.settings.load("$dir\\b.properties", "C:\\d", 40007u64)
         assert b.folder == "C:\\d"
         assert b.port == 20007u64
@@ -49,6 +51,7 @@ test "settings survive a save, and bad values fall back" {
         assert b.up_kib == 0u64
         assert b.resume
         assert b.tracker_list == ""
+        assert b.crypt == .Allow && b.peers_each == 80u64 && b.player == "" && b.dht
         let list: Vec<ht.settings.Indexer> = [ht.settings.Indexer { id: "1", name: "My = one", url: "http://127.0.0.1:9117/torznab/", key: "k#1" }]
         assert ht.settings.save_indexers("$dir\\t.properties", list)
         assert ht.settings.load_indexers("$dir\\t.properties") == list
@@ -82,6 +85,18 @@ test "the settings form explains what is wrong" {
     bad.watch = "in|out"
     let (_, watch) = bad.check()
     assert watch == "Enter a valid watch folder."
+    bad = good.clone()
+    bad.player = "vlc"
+    let (_, player) = bad.check()
+    assert player.starts_with("Enter the full path of the player")
+    bad = good.clone()
+    bad.peers_each = "0"
+    let (_, each) = bad.check()
+    assert each == "Enter 1 to 1000 connections for each torrent."
+    bad = good.clone()
+    bad.downloads = "many"
+    let (_, downloads) = bad.check()
+    assert downloads == "Enter the number of active downloads, or 0 for no limit."
     assert (ht.settings.clean_folder("c:/a/./b/../c\\") ?? "") == "c:\\a\\c"
     assert ht.settings.clean_folder("folder").is_none()
     assert ht.settings.clean_folder("C:\\a?b").is_none()
@@ -247,8 +262,8 @@ test "the browser extension's messages" {
     }
     let a = ht.native.answer("")
     assert a.byte(0u64).to_u64() + 4u64 == a.len()
-    assert tail(a) == "{\"ok\":true,\"version\":\"2.0.1\"}"
-    assert tail(ht.native.answer("no")) == "{\"ok\":false,\"error\":\"no\",\"version\":\"2.0.1\"}"
+    assert tail(a) == "{\"ok\":true,\"version\":\"2.0.2\"}"
+    assert tail(ht.native.answer("no")) == "{\"ok\":false,\"error\":\"no\",\"version\":\"2.0.2\"}"
     assert ht.native.manifest("C:\\a\\HTorrent.exe").contains("\"path\": \"C:\\\\a\\\\HTorrent.exe\"")
 }
 

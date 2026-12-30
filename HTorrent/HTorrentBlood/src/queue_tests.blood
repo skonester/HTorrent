@@ -1,0 +1,124 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0.
+/// The queue, the upload slots and encrypted connections. No torrent data moves in any of these.
+namespace ht.engine
+
+test "the best of a list are chosen, highest first" {
+    assert best_of([(4u64, 10u64), (7u64, 30u64), (9u64, 20u64)], 2u64) == [7u64, 9u64]
+    assert best_of([(4u64, 10u64)], 3u64) == [4u64]
+    assert best_of([(4u64, 10u64)], 0u64).is_empty()
+}
+
+test "how a connection opens follows the setting and what the peer did before" {
+    assert !veiled(.Off, true)
+    assert !veiled(.Allow, false) && veiled(.Allow, true)
+    assert veiled(.Prefer, false) && !veiled(.Prefer, true)
+    assert veiled(.Require, true)
+    assert opening(b"") == .None
+    assert opening(b"\x13BitTorrent") == .None
+    assert opening(b"\x13BitTorrent protocol and more") == .Some(false)
+    assert opening(b"\x13Bittorrent protocol") == .Some(true)
+    assert opening(b"x") == .Some(true)
+}
+
+/// The statuses of all torrents, in the list's order.
+fn statuses(v: View) -> str {
+    let out = ""
+    for r in v.rows { out = "$out${r.status.name()} " }
+    out
+}
+
+fn wait_statuses(l: Link, want: str, ms: u64) -> str needs { std.tasks.Tasks, std.sys.Clock } {
+    let end = mono_ms() + ms
+    loop {
+        let got = statuses(l.view())
+        if got == want || mono_ms() > end { return got }
+        std.tasks.sleep(std.time.millis(20i64)) ?? ()
+    }
+}
+
+/// A torrent of one small file; `seed` makes it differ from the others.
+fn small(seed: u64) -> Vec<Item> { [Item { path: "file$seed.bin", data: sample(40000u64, seed) }] }
+
+test "torrents wait in the queue for a free place" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, ht.os.Win, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let dir = test_dir("queue")
+        let files: Vec<Vec<u8>> = []
+        for k in 1u64..5u64 { files.push(make_torrent(small(k), 16384u64, false)) }
+        // The fourth is complete already.
+        write_items("$dir\\got", small(4u64))
+        let notes = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move notes)
+        let one = offline("$dir\\a", "$dir\\got")
+        one.options = Options { downloads: 1u64 }
+        with_engine(one, { a =>
+            for f in files { a.send(.AddTorrent { data: f.clone(), root: "$dir\\got", start: true }) }
+            note(notes, wait_statuses(a, "DOWNLOADING QUEUED QUEUED QUEUED ", 5000u64))
+            // Stopping one makes room for the next, and a waiting one can be stopped too.
+            a.send(.Stop(id_of(files[0])))
+            a.send(.Pause(id_of(files[2])))
+            note(notes, wait_statuses(a, "STOPPED DOWNLOADING PAUSED QUEUED ", 5000u64))
+            a.send(.Set(Options { downloads: 0u64 }))
+            // Without a limit the last one is checked, and turns out to be complete.
+            note(notes, wait_statuses(a, "STOPPED DOWNLOADING PAUSED SEEDING ", 5000u64))
+            a.send(.StartAll)
+            note(notes, wait_statuses(a, "DOWNLOADING DOWNLOADING DOWNLOADING SEEDING ", 5000u64))
+            // A lower limit puts the last ones back, and a finished torrent has places of its own.
+            a.send(.Set(Options { downloads: 2u64, seeds: 1u64 }))
+            note(notes, wait_statuses(a, "DOWNLOADING DOWNLOADING QUEUED SEEDING ", 5000u64))
+        })
+        // The queue is remembered.
+        with_engine(Setup { options: Options { downloads: 1u64 }, ..offline("$dir\\a", "$dir\\got") }, { a =>
+            note(notes, wait_statuses(a, "DOWNLOADING QUEUED QUEUED SEEDING ", 5000u64))
+        })
+        assert noted(notes) == "DOWNLOADING QUEUED QUEUED QUEUED /STOPPED DOWNLOADING PAUSED QUEUED /STOPPED DOWNLOADING PAUSED SEEDING /DOWNLOADING DOWNLOADING DOWNLOADING SEEDING /DOWNLOADING DOWNLOADING QUEUED SEEDING /DOWNLOADING QUEUED QUEUED SEEDING /"
+    }
+}
+
+/// Waits until the engine shows a connected peer; returns whether it is encrypted, or "none".
+fn meets(l: Link, ms: u64) -> str needs { std.tasks.Tasks, std.sys.Clock } {
+    let end = mono_ms() + ms
+    loop {
+        let v = l.view()
+        if !v.detail.peers.is_empty() { return if v.detail.peers[0].contains("encrypted") { "encrypted" } else { "plain" } }
+        if mono_ms() > end { return "none" }
+        std.tasks.sleep(std.time.millis(20i64)) ?? ()
+    }
+}
+
+/// Two engines that have nothing of the torrent meet, so they can only shake hands.
+fn handshake(dir: str, file: Vec<u8>, from: Crypt, to: Crypt, notes: std.sync.Shared<std.sync.Mutex<str>>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win, std.tasks.Tasks, std.sys.Clock } {
+    let there = Setup { options: Options { crypt: to }, ..offline("$dir\\there", "$dir\\there-files") }
+    let here = Setup { options: Options { crypt: from, slots: 1u64 }, ..offline("$dir\\here", "$dir\\here-files") }
+    with_engine(there, { b =>
+        b.send(.AddTorrent { data: file.clone(), root: "$dir\\there-files", start: true })
+        b.send(.Watch(id_of(file)))
+        let port = wait_for(b, .Downloading, 5000u64).port
+        with_engine(here, { a =>
+            a.send(.AddTorrent { data: file.clone(), root: "$dir\\here-files", start: true })
+            a.send(.Watch(id_of(file)))
+            a.send(.AddPeer { id: id_of(file), addr: ht.util.Addr.v4(0x7f000001u32, port) })
+            let wait = if from == .Off && to == .Require || from == .Require && to == .Off { 1500u64 } else { 5000u64 }
+            note(notes, "${meets(a, wait)} ${meets(b, wait)}")
+        })
+    })
+}
+
+test "two engines shake hands, encrypted or not as their settings say" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, ht.os.Win, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let dir = test_dir("handshake")
+        let file = make_torrent(small(5u64), 16384u64, false)
+        let notes = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move notes)
+        handshake("$dir\\1", file, .Allow, .Allow, notes)
+        // The plain connection is refused, and the encrypted one follows at once.
+        handshake("$dir\\2", file, .Allow, .Require, notes)
+        handshake("$dir\\3", file, .Prefer, .Allow, notes)
+        // The encrypted connection is refused, and the plain one follows.
+        handshake("$dir\\4", file, .Prefer, .Off, notes)
+        handshake("$dir\\5", file, .Require, .Allow, notes)
+        handshake("$dir\\6", file, .Require, .Off, notes)
+        handshake("$dir\\7", file, .Off, .Require, notes)
+        assert noted(notes) == "plain plain/encrypted encrypted/encrypted encrypted/plain plain/encrypted encrypted/none none/none none/"
+    }
+}

@@ -4,8 +4,6 @@
 namespace ht.engine
 
 const MAX_BODY: u64 = 33554432u64
-/// How far ahead of the player pieces are fetched first.
-const READ_AHEAD: u64 = 33554432u64
 
 struct Conn {
     alive: bool
@@ -14,6 +12,8 @@ struct Conn {
     inbox: std.bytes.Bytes
     outbox: std.bytes.Bytes
     want_write: bool
+    /// From the TV, which may only read its file.
+    cast: bool
     /// Close once everything is sent.
     closing: bool
     since: u64
@@ -39,10 +39,14 @@ struct Request {
 
 fn Conn.token(c: Conn, slot: u64) -> u64 { CONNS | ((c.id & 0xffffffffu64) << 16u64) | slot }
 
-fn Engine.accept_conns(mut e: Engine, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+fn Engine.accept_conns(mut e: Engine, cast: bool, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
     for _n in 0u64..16u64 {
-        let fd = ht.net.accept(e.api)
+        let fd = ht.net.accept(if cast { e.cast } else { e.api })
         if fd < 0i32 { return }
+        if cast && !e.is_tv(ht.net.peer_of(fd)) {
+            ht.net.close(fd)
+            continue
+        }
         ht.net.no_delay(fd)
         let slot = e.conns.len()
         for k in 0u64..e.conns.len() { if !e.conns[k].alive { slot = k; break } }
@@ -51,7 +55,7 @@ fn Engine.accept_conns(mut e: Engine, now: u64) needs { std.sys.Fs, std.sys.Net,
             continue
         }
         let c = Conn {
-            alive: true, id: e.id(), fd, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), want_write: false, closing: false,
+            alive: true, id: e.id(), fd, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), want_write: false, cast, closing: false,
             since: now, torrent: 0u64, head: "", at: 0u64, end: 0u64, file_end: 0u64, waiting: now,
         }
         e.fresh.push((fd, c.token(slot)))
@@ -62,9 +66,7 @@ fn Engine.accept_conns(mut e: Engine, now: u64) needs { std.sys.Fs, std.sys.Net,
 fn Engine.close_conn(mut e: Engine, c: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
     if !e.conns[c].alive { return }
     let fd = e.conns[c].fd
-    let waiting = e.fresh.len()
-    e.fresh.retain({ f => f.0 != fd })
-    if e.fresh.len() < waiting { ht.net.close(fd) } else { e.dead.push(fd) }
+    e.retire(fd)
     e.conns[c].alive = false
     e.conns[c].fd = -1i32
     e.conns[c].torrent = 0u64
@@ -97,7 +99,7 @@ fn Engine.conn_event(mut e: Engine, token: u64, readable: bool, failed: bool, no
         e.conns[c].inbox = move inbox
         return
     }
-    if parsed is .Some(r) { e.answer(c, r, now) }
+    if parsed is .Some(r) { if e.conns[c].cast { e.answer_cast(c, r, now) } else { e.answer(c, r, now) } }
 }
 
 enum Parsed {
@@ -244,7 +246,7 @@ fn Engine.answer(mut e: Engine, c: u64, r: Request, now: u64) needs { std.sys.Fs
             if data.is_empty() { e.reply_error(c, 500u64, "Metadata not available") } else { e.reply_bytes(c, "application/x-bittorrent", data, head_only) }
         }
         else if action == "haves" { e.reply_bytes(c, "application/octet-stream", ht.storage.bitfield(e.torrents[i].have), head_only) }
-        else if action == "stream" && n > 3u64 { e.start_stream(c, i, parts[3u64], r.range, head_only, now) }
+        else if action == "stream" && n > 3u64 { e.start_stream(c, i, parts[3u64], r.range, head_only, "", now) }
         else { e.reply_error(c, 404u64, "Unknown endpoint") }
         return
     }
@@ -399,7 +401,7 @@ pub fn content_type(path: str) -> str {
     }
 }
 
-fn Engine.start_stream(mut e: Engine, c: u64, i: u64, file: str, range: str, head_only: bool, now: u64) {
+fn Engine.start_stream(mut e: Engine, c: u64, i: u64, file: str, range: str, head_only: bool, extra: str, now: u64) {
     let f = std.num.parse_u64(file) ?? {
         e.reply_error(c, 400u64, "Missing file index")
         return
@@ -419,7 +421,7 @@ fn Engine.start_stream(mut e: Engine, c: u64, i: u64, file: str, range: str, hea
         return
     }
     let (first, end) = span
-    let more = if range.is_empty() { "Accept-Ranges: bytes\r\n" } else { "Accept-Ranges: bytes\r\nContent-Range: bytes $first-${ht.util.sat_sub(end, 1u64)}/$size\r\n" }
+    let more = if range.is_empty() { "${extra}Accept-Ranges: bytes\r\n" } else { "${extra}Accept-Ranges: bytes\r\nContent-Range: bytes $first-${ht.util.sat_sub(end, 1u64)}/$size\r\n" }
     let head = head_of(if range.is_empty() { 200u64 } else { 206u64 }, content_type(path), end - first, more)
     if head_only || first == end {
         e.conns[c].outbox.push_str(head)
@@ -432,6 +434,58 @@ fn Engine.start_stream(mut e: Engine, c: u64, i: u64, file: str, range: str, hea
     e.conns[c].end = offset + end
     e.conns[c].file_end = offset + size
     e.conns[c].waiting = now
+}
+
+// ---- A TV on this network ----
+
+fn Engine.is_tv(e: Engine, from: Option<ht.util.Addr>) -> bool {
+    match from {
+        .Some(a) => !a.v6 && a.lo == e.show.tv.to_u64()
+        .None => false
+    }
+}
+
+/// Opens a socket on the network the TV is on, for one file of one torrent. The 127.0.0.1 one stays closed to it.
+fn Engine.open_cast(mut e: Engine, id: str, file: u64, tv: u32, key: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    e.close_cast()
+    let i = e.find(id) ?? return
+    let name = match e.torrents[i].meta {
+        .Some(m) => if file < m.files.len() { m.files[file].path.clone() } else { return }
+        .None => return
+    }
+    let ip = ht.os.Win.local_ip_for(tv)
+    if ip == 0u32 { return }
+    let (fd, port) = ht.net.listen(ht.util.Addr.v4(ip, 0u16), false)
+    if fd < 0i32 { return }
+    e.cast = fd
+    e.fresh.push((fd, CAST))
+    // Some TVs go by the ending of the name.
+    let dot = name.rfind(".") ?? name.len()
+    let path = "/cast/$key/film${ht.util.percent_encode_raw(ht.util.ascii_lower(name[dot..name.len()]))}"
+    e.show = Show { torrent: e.torrents[i].uid, file, tv, path: path.clone(), url: "http://${ht.util.format_ipv4(ip)}:$port$path" }
+}
+
+fn Engine.close_cast(mut e: Engine) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    for c in 0u64..e.conns.len() { if e.conns[c].alive && e.conns[c].cast { e.close_conn(c) } }
+    let fd = e.cast
+    e.retire(fd)
+    e.cast = -1i32
+    e.show = Show {}
+}
+
+fn Engine.answer_cast(mut e: Engine, c: u64, r: Request, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    if r.method != "GET" && r.method != "HEAD" {
+        e.reply_error(c, 405u64, "Method not allowed")
+        return
+    }
+    let torrent = e.show.torrent
+    let i = if r.path == e.show.path && !r.path.is_empty() { e.by_uid(torrent) } else { Option<u64>.None }
+    let .Some(t) = i else {
+        e.reply_error(c, 404u64, "Not found")
+        return
+    }
+    let extra = "Access-Control-Allow-Origin: *\r\n${ht.cast.dlna_headers()}"
+    e.start_stream(c, t, "${e.show.file}", r.range, r.method == "HEAD", extra, now)
 }
 
 /// Moves streams on, and tells their torrents which pieces to fetch first.
@@ -466,7 +520,7 @@ fn Engine.feed_stream(mut e: Engine, c: u64, now: u64) needs { std.sys.Fs, std.s
         let at = e.conns[c].at
         let p = at / size
         if !e.torrents[i].ready || !e.torrents[i].have[p] {
-            let why = if !e.torrents[i].running { "Torrent is paused" } else if now > e.conns[c].waiting + 60000u64 { "Timed out waiting for stream data" } else { "" }
+            let why = if e.torrents[i].queued { "Torrent is waiting for its turn" } else if !e.torrents[i].running { "Torrent is paused" } else if now > e.conns[c].waiting + 60000u64 { "Timed out waiting for stream data" } else { "" }
             if !why.is_empty() { e.end_stream(c, why) }
             return
         }
@@ -513,10 +567,10 @@ fn Engine.wanted_now(e: Engine, i: u64) -> Vec<u32> {
     if !e.torrents[i].ready { return out }
     for c in 0u64..e.conns.len() {
         if !e.conns[c].alive || e.conns[c].torrent != e.torrents[i].uid { continue }
-        let last = (std.num.min(e.conns[c].at + READ_AHEAD, e.conns[c].file_end) - 1u64) / size
+        let last = (std.num.min(e.conns[c].at + e.opts.ahead, e.conns[c].file_end) - 1u64) / size
         let n = 0u64
         for p in (e.conns[c].at / size)..(last + 1u64) {
-            if n >= 64u64 { break }
+            if n >= 256u64 { break }
             if e.torrents[i].have[p] || out.contains(p.to_u32()) { continue }
             out.push(p.to_u32())
             n += 1u64

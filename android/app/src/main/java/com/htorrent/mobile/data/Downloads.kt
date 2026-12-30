@@ -167,24 +167,23 @@ object Downloads {
 
     /**
      * Copies a finished torrent's files to Downloads (or the chosen folder), named after the torrent when it has several.
-     * Without seeding, the app's copy goes right after ([cleanUpTorrent] follows when the engine lets go of it).
+     * Without seeding, the app's copy goes right after ([cleanUpTorrent] follows when the engine lets go of it). While it
+     * seeds, that copy stays until the seeding ends.
      */
     private fun saveTorrent(id: Long, info: com.htorrent.mobile.torrent.TorrentInfo, folder: File, files: List<com.htorrent.mobile.torrent.TorrentFileInfo>, seeding: Boolean) {
         try {
-            var first: Publisher.Saved? = null
-            for (f in files) {
-                val source = File(folder, f.path)
-                val base = f.path.substringAfterLast('/')
-                val name = if (files.size == 1) base else FileNames.sanitize(info.name + " - " + base)
-                val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(base.substringAfterLast('.', "").lowercase())
-                val saved = Publisher.publish(app, source, name, mime, settings.categoryFolders, settings.saveTree)
-                if (first == null) first = saved
+            val saved = files.associate { f ->
+                val name = info.savedName(f, alone = files.size == 1)
+                val mime = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase())
+                f.index to Publisher.publish(app, File(folder, f.path), name, mime, settings.categoryFolders, settings.saveTree, keepSource = seeding)
             }
+            // What opens with one tap, and what the notification opens.
+            val main = saved[info.mainFile?.index] ?: saved.values.firstOrNull()
             update(id) {
                 it.copy(status = Status.COMPLETE, written = info.selectedSize, size = info.selectedSize, speed = 0,
-                    fileName = if (files.size == 1) first!!.name else it.fileName,
-                    contentUri = first?.uri?.toString(), savedPath = first?.path, finishedAt = System.currentTimeMillis(), error = null,
-                    torrent = it.torrent?.copy(seeding = seeding && synchronized(this) { id in seeders }))
+                    fileName = if (files.size == 1) main!!.name else it.fileName,
+                    contentUri = main?.uri?.toString(), savedPath = main?.path, finishedAt = System.currentTimeMillis(), error = null,
+                    torrent = it.torrent?.copy(seeding = seeding && synchronized(this) { id in seeders }, saved = saved.mapValues { (_, s) -> s.uri.toString() }))
             }
             get(id)?.let { Notifier.finished(app, it) }
         } catch (e: Exception) {
@@ -192,6 +191,21 @@ object Downloads {
             stopSeeding(id)
         }
     }
+
+    /**
+     * Where a finished torrent's file is. Torrents finished before version 2.0.2 kept no list of their files, so those are
+     * looked up by the name they were saved under.
+     */
+    fun savedFile(item: DownloadItem, file: com.htorrent.mobile.torrent.TorrentFileInfo): String? {
+        val info = item.torrent ?: return null
+        if (item.status != Status.COMPLETE) return null
+        info.saved[file.index]?.let { return it }
+        if (info.selectedFiles.size == 1) return item.contentUri
+        return if (info.saved.isEmpty()) Publisher.find(app, info.savedName(file, alone = false))?.toString() else null
+    }
+
+    /** What opening a finished download opens: the file, or a torrent's video. */
+    fun mainUri(item: DownloadItem): String? = item.torrent?.mainFile?.let { savedFile(item, it) } ?: item.contentUri
 
     /** The torrent is done in the engine: its task, checkpoint and the app's copy of its files go. Runs on [torrentIo]. */
     private fun cleanUpTorrent(id: Long) {
@@ -402,7 +416,7 @@ object Downloads {
             // The engine lets go of the torrent (and forgets its checkpoint) before its files are deleted.
             if (item.isTorrent) com.htorrent.mobile.torrent.TorrentEngine.forget(engineId(id))
             torrentDir(id).deleteRecursively(); torrentState(id).deleteRecursively()
-            if (deleteFile) item.contentUri?.let { Publisher.delete(app, it) }
+            if (deleteFile) (listOfNotNull(item.contentUri) + item.torrent?.saved?.values.orEmpty()).distinct().forEach { Publisher.delete(app, it) }
         }
         pump()
     }

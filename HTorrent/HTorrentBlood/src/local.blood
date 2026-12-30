@@ -52,11 +52,18 @@ pub struct PortMap {
     at: u64
 }
 
-pub fn PortMap.open(tcp: u16, udp: u16, now: u64) -> PortMap needs { std.sys.Net } {
+pub fn PortMap.open(w: ht.net.Way, tcp: u16, udp: u16, now: u64) -> PortMap needs { std.sys.Net, ht.os.Win } {
     PortMap {
-        sock: ht.net.udp(false, 0u16), tcp, udp, phase: .Rest, service: .None, from: ht.util.Addr.v4(0u32, 0u16),
+        sock: ht.net.udp(w, false, 0u16), tcp, udp, phase: .Rest, service: .None, from: ht.util.Addr.v4(0u32, 0u16),
         location: "", handle: 0u64, at: now,
     }
+}
+
+/// Lets go of a request under way; the socket is the caller's to close.
+pub fn PortMap.stop(mut p: PortMap) needs { ht.os.Win } {
+    if p.handle != 0u64 { ht.os.Win.http_free(p.handle) }
+    p.handle = 0u64
+    p.phase = .Rest
 }
 
 pub fn PortMap.tick(mut p: PortMap, now: u64) needs { std.sys.Net, ht.os.Win } {
@@ -121,7 +128,7 @@ pub fn PortMap.receive(mut p: PortMap, data: [u8], from: ht.util.Addr) needs { h
 }
 
 /// Only the device that answered may be asked: nothing on the network can point us elsewhere.
-priv fn same_host(url: str, from: ht.util.Addr) -> bool {
+pub fn same_host(url: str, from: ht.util.Addr) -> bool {
     let u = ht.util.parse_url(url) ?? return false
     if u.scheme != "http" && u.scheme != "https" { return false }
     match ht.util.Addr.parse(u.host, from.port) {
@@ -131,7 +138,7 @@ priv fn same_host(url: str, from: ht.util.Addr) -> bool {
 }
 
 /// The text inside the first `<name>` of `xml`.
-priv fn tag(xml: str, name: str) -> Option<str> {
+pub fn tag(xml: str, name: str) -> Option<str> {
     let open = "<$name>"
     let a = xml.find(open) ?? return .None
     let rest = xml[(a + open.len())..xml.len()].clone()

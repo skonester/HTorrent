@@ -1,5 +1,5 @@
 // Adapted from bloodtorrent's wire.blood (https://github.com/Illyism/bloodtorrent). Copyright (c) 2026 Ilias Ism, MIT License.
-// Modified for HTorrent by Skonester on 2026-12-28. Licensed under GPL-3.0; see BLOODTORRENT-NOTICE.md.
+// Modified for HTorrent by Skonester on 2026-12-30. Licensed under GPL-3.0; see BLOODTORRENT-NOTICE.md.
 /// BitTorrent peer wire protocol (BEP 3, BEP 6 Fast, BEP 9 ut_metadata, BEP 10 Extension, BEP 11 PEX).
 ///
 /// All message writers append directly into a peer's reusable `std.bytes.Bytes` outbox so
@@ -35,7 +35,7 @@ pub const OUR_UT_PEX_ID: u8 = 2u8
 pub const METADATA_PIECE_SIZE: u64 = 16384u64
 
 /// Write a 68-byte BEP 3 handshake advertising BEP 10 (extensions) + BEP 6 (Fast) + BEP 5 (DHT).
-pub fn write_handshake(mut out: std.bytes.Bytes, info_hash: ht.util.InfoHash, peer_id: [u8; 20]) {
+pub fn write_handshake(mut out: std.bytes.Bytes, info_hash: ht.util.InfoHash, peer_id: [u8; 20], dht: bool) {
     out.push_byte(19u8)
     out.push_str("BitTorrent protocol")
     // Reserved bytes: byte 5 bit 0x10 = BEP 10 extensions; byte 7 bit 0x04 = BEP 6 Fast, 0x01 = DHT
@@ -46,7 +46,7 @@ pub fn write_handshake(mut out: std.bytes.Bytes, info_hash: ht.util.InfoHash, pe
     out.push_byte(0u8)
     out.push_byte(0x10u8)
     out.push_byte(0u8)
-    out.push_byte(0x05u8)
+    out.push_byte(if dht { 0x05u8 } else { 0x04u8 })
     out.push_bytes(info_hash.bytes)
     out.push_bytes(peer_id)
 }

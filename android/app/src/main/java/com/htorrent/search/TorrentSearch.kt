@@ -1,10 +1,10 @@
-// Android version of the desktop app's search API (HTorrent/HTorrentCompose/src/main/kotlin/com/htorrent/search/TorrentSearch.kt):
-// the same models and TorrentSearch, with SearchHttp on HttpURLConnection because Android has no java.net.http.
-// Json.kt and Providers.kt are unchanged copies of the desktop files; Sources.kt adds the Internet Archive and Torznab.
+// Torrent site search: the models, TorrentSearch, and SearchHttp on HttpURLConnection because Android has no java.net.http.
+// Providers.kt has the sites, and Sources.kt adds the Internet Archive and Torznab. The Windows app has its own version
+// (HTorrent/HTorrentBlood/src/search.blood); when a site changes, change both.
 // Kotlin/JVM adaptation of TorrentSearch-Kotlin's search API (TorrentSearch, TorrentProvider, models).
 // Copyright (c) 2020 Andrew Carlson. Licensed under MIT.
 // merge() is adapted from Dlora (https://github.com/Amitk2108/dlora). Copyright (C) 2026 Amit Kumar and the Dlora contributors.
-// Modified for HTorrent by Skonester on 2026-12-24. Licensed under GPL-3.0; see android/DLORA-NOTICE.md.
+// Modified for HTorrent by Skonester on 2026-12-30. Licensed under GPL-3.0; see android/DLORA-NOTICE.md.
 package com.htorrent.search
 
 import java.io.IOException

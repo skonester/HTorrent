@@ -1,7 +1,7 @@
 // Adapted from bloodtorrent's engine.blood (https://github.com/Illyism/bloodtorrent).
 // Copyright (c) 2026 Ilias Ism. MIT License; see BLOODTORRENT-NOTICE.md and licenses/bloodtorrent-LICENSE.txt.
-// Modified for HTorrent by Skonester on 2026-12-28: IPv6 peers, chosen files, speed limits, the blocklist, uploads in turn,
-// news of finished pieces, sending peer exchange, and Windows sockets. HTorrent as a whole is licensed under GPL-3.0.
+// Modified for HTorrent by Skonester on 2026-12-30: IPv6 peers, encryption, upload slots, chosen files, speed limits, the blocklist, uploads in turn,
+// news of finished pieces, sending peer exchange, web seeds, one network adapter, and Windows sockets. HTorrent as a whole is licensed under GPL-3.0.
 /// The engine's connections to peers: dialling, messages, and which block to ask whom for.
 namespace ht.engine
 
@@ -11,14 +11,11 @@ const BLOCK_LEN: u32 = 16384u32
 /// Pieces a peer may claim before the metadata tells how many there are.
 const MAX_PIECES: u64 = 8000000u64
 
-const CONNECT_TIMEOUT_MS: u64 = 3000u64
 const HANDSHAKE_TIMEOUT_MS: u64 = 10000u64
 /// How long a peer that owes us blocks may stay silent.
 const READ_TIMEOUT_MS: u64 = 10000u64
 const REQUEST_WINDOW: u64 = 128u64
 const STREAM_WINDOW: u64 = 256u64
-const MAX_PEERS_PER_TORRENT: u64 = 80u64
-const MAX_PEERS_TOTAL: u64 = 250u64
 
 @derive(Copy)
 struct Req {
@@ -91,6 +88,19 @@ struct Peer {
     owned_piece: i64
     /// Blocks it asked for that we haven't sent yet.
     wants: Vec<Req>
+    /// It wants our pieces.
+    wanting: bool
+    /// We keep it waiting for an upload slot.
+    held: bool
+    /// Bytes it sent us and we sent it since the upload slots were last handed out.
+    gave: u64
+    took: u64
+    /// The encrypted handshake while it runs, and then the encryption if there is any.
+    mse: Option<ht.mse.Mse>
+    veiled: bool
+    cipher: ht.mse.Cipher
+    /// How much of `outbox` is encrypted already.
+    sealed: u64
     inbox: std.bytes.Bytes
     outbox: std.bytes.Bytes
     want_write: bool
@@ -111,7 +121,8 @@ priv fn new_peer(id: u64, torrent: u64, fd: i32, addr: ht.util.Addr, source: u8,
     Peer {
         alive: true, id, torrent, fd, addr, source, connecting, shaken: false, extended: false, fast: false, told: false, choking: true,
         interested: false, meta_id: 0u8, pex_id: 0u8, meta_size: 0u64, meta_at: 0u64, reqq: 250u64, have: [], have_all: false, refused: [],
-        in_flight_reqs: [], req_head: 0u64, owned_piece: -1i64, wants: [], inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(),
+        in_flight_reqs: [], req_head: 0u64, owned_piece: -1i64, wants: [], wanting: false, held: true, gave: 0u64, took: 0u64,
+        mse: .None, veiled: false, cipher: ht.mse.Cipher.none(), sealed: 0u64, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(),
         want_write: false, win_bytes: 0u64, win_start: now, est_bps: 0u64, since: now, heard: now, fed: now, spoke: now, pexed: now,
     }
 }
@@ -126,26 +137,98 @@ fn Engine.seat(mut e: Engine, move p: Peer) {
 /// Starts connecting to a peer.
 fn Engine.connect(mut e: Engine, i: u64, a: ht.util.Addr, source: u8, now: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
     if e.peers.len() >= 4096u64 { return false }
-    let started: Option<std.os.TcpConnectStart> = try { .Some(std.sys.Net.connect_start(a.to_socket())?) } catch { _ => .None }
-    let .Some(st) = move started else { return false }
-    let fd = match move st {
-        .Connected(f) => std.os.into_raw(move f)
-        .InProgress(f) => std.os.into_raw(move f)
-    }
+    let fd = ht.net.connect(e.way, a)
+    if fd < 0i32 { return false }
     let id = e.id()
     // Even an instant connection becomes writable at once, which is where the handshake goes out.
     let p = new_peer(id, e.torrents[i].uid, fd, a, source, true, now)
-    ht.wire.write_handshake(mut p.outbox, e.torrents[i].hash, e.peer_id)
+    let at = e.torrents[i].known_at.get(a) ?? 0u64
+    let other = at > 0u64 && e.torrents[i].known[at - 1u64].other_way
+    if veiled(e.opts.crypt, other) {
+        let hello = std.bytes.Bytes.new()
+        ht.wire.write_handshake(mut hello, e.torrents[i].hash, e.peer_id, e.opts.dht)
+        p.mse = .Some(ht.mse.Mse.start(ht.mse.Keys.new(secret()), e.torrents[i].hash.bytes, hello, ways(e.opts.crypt), secret(), mut p.outbox))
+    } else { ht.wire.write_handshake(mut p.outbox, e.torrents[i].hash, e.peer_id, e.opts.dht) }
     e.seat(move p)
     true
+}
+
+// ---- Encryption ----
+
+/// Whether to open a connection encrypted; `other` when this peer closed one that was opened the usual way.
+fn veiled(c: Crypt, other: bool) -> bool {
+    match c {
+        .Off => false
+        .Allow => other
+        .Prefer => !other
+        .Require => true
+    }
+}
+
+/// What we accept after an encrypted handshake.
+fn ways(c: Crypt) -> ht.mse.CryptoOptions { ht.mse.CryptoOptions { level: if c == .Require { 2u32 } else { 3u32 }, prefer_rc4: true } }
+
+fn secret() -> [u8; 20] needs { std.sys.Random } { ht.util.hash_at(ht.dht.random(20u64), 0u64) }
+
+/// How an incoming connection starts: `true` for encrypted, `.None` until enough of it is here.
+fn opening(data: [u8]) -> Option<bool> {
+    let plain = b"\x13BitTorrent protocol"
+    for k in 0u64..std.num.min(data.len(), plain.len()) { if data[k] != plain[k] { return .Some(true) } }
+    if data.len() < plain.len() { .None } else { .Some(false) }
+}
+
+/// Turns what just arrived (`inbox` from `from` on) into the peer protocol's bytes; false when the peer must go.
+fn Engine.unveil(mut e: Engine, s: u64, from: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    if e.peers[s].veiled {
+        let end = e.peers[s].inbox.len()
+        e.peers[s].cipher.decrypt(mut e.peers[s].inbox.slice_mut(from, end))
+        return true
+    }
+    if e.peers[s].mse.is_none() {
+        // A connection we opened in the clear stays so. One from outside shows how it wants to talk first.
+        if e.peers[s].source != INCOMING || e.peers[s].shaken { return true }
+        let sealed = opening(e.peers[s].inbox) ?? return true
+        if !sealed { return e.opts.crypt != .Require }
+        if e.opts.crypt == .Off { return false }
+        e.peers[s].mse = .Some(ht.mse.Mse.accept(ht.mse.Keys.new(secret()), ways(e.opts.crypt), secret()))
+    }
+    let raw = std.mem.replace(mut e.peers[s].inbox, std.bytes.Bytes.new())
+    let running = std.mem.replace(mut e.peers[s].mse, .None)
+    let .Some(m) = move running else { return true }
+    // Our answer goes out even when the handshake fails.
+    let state: Option<ht.mse.Progress> = try { .Some(m.feed(raw, mut e.peers[s].outbox, mut e.peers[s].inbox)?) } catch { _ => .None }
+    if state is .Some(.Torrent(name)) {
+        let hash: Option<[u8; 20]> = .None
+        for i in 0u64..e.torrents.len() { if e.torrents[i].running && ht.mse.skey(e.torrents[i].hash.bytes) == name { hash = .Some(e.torrents[i].hash.bytes) } }
+        let .Some(h) = hash else { return false }
+        state = try { .Some(m.found(h, mut e.peers[s].outbox, mut e.peers[s].inbox)?) } catch { _ => .None }
+    }
+    let .Some(p) = state else { return false }
+    if p == .Done {
+        if m.finish() is .Some(c) {
+            e.peers[s].cipher = move c
+            e.peers[s].veiled = true
+        }
+        e.peers[s].sealed = e.peers[s].outbox.len()
+    } else { e.peers[s].mse = .Some(move m) }
+    true
+}
+
+/// Encrypts what was added to the outbox since the last time.
+fn Engine.seal(mut e: Engine, s: u64) {
+    let end = e.peers[s].outbox.len()
+    let from = e.peers[s].sealed
+    if !e.peers[s].veiled || from >= end { return }
+    e.peers[s].cipher.encrypt(mut e.peers[s].outbox.slice_mut(from, end))
+    e.peers[s].sealed = end
 }
 
 /// How many peers a torrent may hold. Several running torrents share the total, and a finished one needs fewer.
 fn Engine.peer_limit(e: Engine, i: u64) -> u64 {
     let running = 0u64
     for k in 0u64..e.torrents.len() { if e.torrents[k].running { running += 1u64 } }
-    let share = std.num.max(MAX_PEERS_TOTAL / std.num.max(running, 1u64), 10u64)
-    let most = if e.torrents[i].finished() && e.torrents[i].urgent.is_empty() { 30u64 } else { MAX_PEERS_PER_TORRENT }
+    let share = std.num.max(e.opts.peers_total / std.num.max(running, 1u64), 10u64)
+    let most = if e.torrents[i].finished() && e.torrents[i].urgent.is_empty() { std.num.min(30u64, e.opts.peers_each) } else { e.opts.peers_each }
     std.num.min(share, most)
 }
 
@@ -162,7 +245,9 @@ fn Engine.dial(mut e: Engine, i: u64, now: u64) needs { std.sys.Fs, std.sys.Net,
         if e.peers[s].torrent == uid { active += 1u64 }
     }
     let done = e.torrents[i].finished() && e.torrents[i].urgent.is_empty()
-    while active < limit && total < MAX_PEERS_TOTAL {
+    // A tenth of the connections is left for peers that find us.
+    let most = e.opts.peers_total - e.opts.peers_total / 10u64
+    while active < limit && total < most {
         let best: Option<u64> = .None
         for k in 0u64..e.torrents[i].known.len() {
             let tried = e.torrents[i].known[k].tried
@@ -192,12 +277,17 @@ fn Engine.accept_peers(mut e: Engine, listener: i32, now: u64) needs { std.sys.F
         if fd < 0i32 { return }
         let addr = ht.net.peer_of(fd)
         let waiting = 0u64
-        for s in 0u64..e.peers.len() { if e.peers[s].alive && e.peers[s].torrent == 0u64 { waiting += 1u64 } }
+        let total = 0u64
+        for s in 0u64..e.peers.len() {
+            if !e.peers[s].alive { continue }
+            total += 1u64
+            if e.peers[s].torrent == 0u64 { waiting += 1u64 }
+        }
         let .Some(a) = addr else {
             ht.net.close(fd)
             continue
         }
-        if waiting >= 16u64 || e.block.blocks(a) {
+        if waiting >= 16u64 || total >= e.opts.peers_total || e.block.blocks(a) {
             ht.net.close(fd)
             continue
         }
@@ -214,16 +304,27 @@ fn Engine.close_peer(mut e: Engine, s: u64) needs { std.sys.Fs, std.sys.Net, std
     if e.by_uid(e.peers[s].torrent) is .Some(i) {
         e.torrents[i].metas.retain({ m => m.owner != id })
         e.torrents[i].dial = true
+        // One that answered but never said hello may want it encrypted, or not: it is tried the other way at once, and
+        // then not again for a while.
+        let either = e.opts.crypt == .Allow || e.opts.crypt == .Prefer
+        if either && e.torrents[i].running && !e.peers[s].connecting && !e.peers[s].shaken && e.peers[s].source != INCOMING {
+            let at = e.torrents[i].known_at.get(e.peers[s].addr) ?? 0u64
+            if at > 0u64 {
+                let other = !e.torrents[i].known[at - 1u64].other_way
+                e.torrents[i].known[at - 1u64].other_way = other
+                if other { e.torrents[i].known[at - 1u64].tried = 0u64 }
+            }
+        }
     }
     let fd = e.peers[s].fd
-    // One that is not registered yet must not be registered after it closed.
-    let waiting = e.fresh.len()
-    e.fresh.retain({ f => f.0 != fd })
-    if e.fresh.len() < waiting { ht.net.close(fd) } else { e.dead.push(fd) }
+    e.retire(fd)
     e.peers[s].alive = false
     e.peers[s].fd = -1i32
     e.peers[s].inbox = std.bytes.Bytes.new()
     e.peers[s].outbox = std.bytes.Bytes.new()
+    e.peers[s].sealed = 0u64
+    e.peers[s].mse = .None
+    e.peers[s].veiled = false
     e.peers[s].have = []
     e.peers[s].wants = []
 }
@@ -537,13 +638,14 @@ fn Engine.fill_all(mut e: Engine, i: u64, now: u64) {
 }
 
 /// The pieces a player waits for changed. After a jump, everything else is taken back so they come first.
-fn Engine.set_urgent(mut e: Engine, i: u64, move want: Vec<u32>) {
+fn Engine.set_urgent(mut e: Engine, i: u64, move want: Vec<u32>) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
     let jumped = !want.is_empty() && !e.torrents[i].urgent.contains(want[0u64])
     e.torrents[i].urgent = move want
     e.torrents[i].refill = true
     if e.torrents[i].urgent.is_empty() { e.prune(i, false) }
     if !jumped { return }
     let uid = e.torrents[i].uid
+    e.drop_fetches(uid, true)
     for s in 0u64..e.peers.len() {
         if !e.peers[s].alive || !e.peers[s].shaken || e.peers[s].torrent != uid { continue }
         let kept: Vec<Req> = []
@@ -577,6 +679,7 @@ fn Engine.block_came(mut e: Engine, s: u64, i: u64, piece: u32, begin: u32, data
     e.dirty = true
     e.peers[s].fed = now
     e.peers[s].win_bytes += len
+    e.peers[s].gave += len
     let span = ht.util.sat_sub(now, e.peers[s].win_start)
     if span >= 150u64 {
         let sample = e.peers[s].win_bytes * 1000u64 / span
@@ -585,6 +688,14 @@ fn Engine.block_came(mut e: Engine, s: u64, i: u64, piece: u32, begin: u32, data
         e.peers[s].win_start = now
     }
     let _ = e.peers[s].pop_request(piece, begin)
+    let id = e.peers[s].id
+    e.store_block(i, s, id, id, piece, begin, data)
+}
+
+/// Puts a block into its piece. `owner` is who may claim the piece, `from` who answers for the data, and `s` the peer's
+/// place, which a web server doesn't have.
+fn Engine.store_block(mut e: Engine, i: u64, s: u64, owner: u64, from: u64, piece: u32, begin: u32, data: [u8]) {
+    let len = data.len()
     let pu = piece.to_u64()
     if pu >= e.torrents[i].in_flight_slot.len() || begin % BLOCK_LEN != 0u32 { return }
     let islot = e.torrents[i].in_flight_slot[pu]
@@ -593,12 +704,11 @@ fn Engine.block_came(mut e: Engine, s: u64, i: u64, piece: u32, begin: u32, data
     let b = (begin / BLOCK_LEN).to_u64()
     if e.torrents[i].in_flight[a].verifying || b >= e.torrents[i].in_flight[a].block_state.len() || e.torrents[i].in_flight[a].block_state[b] == 2u8 { return }
     if len != std.num.min(e.torrents[i].in_flight[a].piece_len.to_u64() - begin.to_u64(), BLOCK) { return }
-    let id = e.peers[s].id
-    if e.torrents[i].exclusive_only[pu] && e.torrents[i].in_flight[a].owner_peer != id { return }
+    if e.torrents[i].exclusive_only[pu] && e.torrents[i].in_flight[a].owner_peer != owner { return }
     e.torrents[i].in_flight[a].buf.copy_from_slice(begin.to_u64(), data, 0u64, len)
     e.torrents[i].in_flight[a].block_state[b] = 2u8
     e.torrents[i].in_flight[a].missing_blocks -= 1u32
-    if !e.torrents[i].in_flight[a].contributors.contains(id) { e.torrents[i].in_flight[a].contributors.push(id) }
+    if !e.torrents[i].in_flight[a].contributors.contains(from) { e.torrents[i].in_flight[a].contributors.push(from) }
     if e.torrents[i].in_flight[a].block_hedges[b] > 0u8 {
         // The others that were asked for it needn't send it.
         let uid = e.torrents[i].uid
@@ -623,6 +733,7 @@ fn Engine.verified(mut e: Engine, i: u64, piece: u32, good: bool) needs { std.sy
     if !good {
         e.torrents[i].next_bulk_piece = std.num.min(e.torrents[i].next_bulk_piece, p)
         if from.len() == 1u64 {
+            if e.web_at(i, from[0u64]) is .Some(w) { e.web_lied(i, w, piece) }
             for s in 0u64..e.peers.len() { if e.peers[s].alive && e.peers[s].id == from[0u64] { e.ban(s, i) } }
         } else {
             // One of several lied. Next time a single peer sends the whole piece, which shows who.
@@ -670,7 +781,13 @@ fn Engine.peer_event(mut e: Engine, token: u64, readable: bool, writable: bool, 
     let before = e.peers[s].inbox.len()
     let fd = e.peers[s].fd
     let alive = ht.net.fill(fd, mut e.peers[s].inbox, 1048576u64)
-    if e.peers[s].inbox.len() > before { e.peers[s].heard = now }
+    if e.peers[s].inbox.len() > before {
+        e.peers[s].heard = now
+        if !e.unveil(s, before) {
+            e.close_peer(s)
+            return
+        }
+    }
     // What arrived before the connection closed still counts.
     if !e.read_messages(s, now) || !alive { e.close_peer(s) }
 }
@@ -710,9 +827,9 @@ fn Engine.shake(mut e: Engine, s: u64, data: [u8], now: u64) -> bool needs { std
     if incoming {
         let n = 0u64
         for o in 0u64..e.peers.len() { if e.peers[o].alive && e.peers[o].torrent == uid { n += 1u64 } }
-        if n >= MAX_PEERS_PER_TORRENT + 1u64 || e.torrents[i].banned.contains(ht.util.Addr { port: 0u16, ..e.peers[s].addr }) { return false }
+        if n >= e.opts.peers_each + 1u64 || e.torrents[i].banned.contains(ht.util.Addr { port: 0u16, ..e.peers[s].addr }) { return false }
         e.peers[s].torrent = uid
-        ht.wire.write_handshake(mut e.peers[s].outbox, e.torrents[i].hash, e.peer_id)
+        ht.wire.write_handshake(mut e.peers[s].outbox, e.torrents[i].hash, e.peer_id, e.opts.dht)
     }
     e.peers[s].shaken = true
     e.peers[s].extended = h.supports_ext
@@ -724,15 +841,86 @@ fn Engine.shake(mut e: Engine, s: u64, data: [u8], now: u64) -> bool needs { std
         e.peers[s].told = true
     }
     if h.supports_ext { e.tell_extensions(s, i) }
-    if h.supports_dht && e.online && !e.torrents[i].private() {
+    if h.supports_dht && e.dht_on() && !e.torrents[i].private() {
         e.peers[s].outbox.push_u32_be(3u32)
         e.peers[s].outbox.push_byte(ht.wire.MSG_PORT)
         e.peers[s].outbox.push_u16_be(e.dht.port)
     }
     e.sync_interest(s, i)
-    // Every peer may download the pieces we have.
-    ht.wire.write_simple(mut e.peers[s].outbox, ht.wire.MSG_UNCHOKE)
+    // Without a limit on upload slots, every peer may download the pieces we have.
+    if e.opts.slots == 0u64 { e.unchoke(s) }
     true
+}
+
+fn Engine.unchoke(mut e: Engine, s: u64) {
+    if !e.peers[s].held { return }
+    e.peers[s].held = false
+    ht.wire.write_simple(mut e.peers[s].outbox, ht.wire.MSG_UNCHOKE)
+}
+
+fn Engine.choke(mut e: Engine, s: u64) {
+    if e.peers[s].held { return }
+    e.peers[s].held = true
+    ht.wire.write_simple(mut e.peers[s].outbox, ht.wire.MSG_CHOKE)
+    // What it still waits for is dropped; a Fast peer hears that for each block.
+    let wants = std.mem.replace(mut e.peers[s].wants, [])
+    if e.peers[s].fast { for k in 0u64..wants.len() { reject(mut e.peers[s].outbox, wants[k]) } }
+}
+
+/// The `n` with the highest scores, of `(slot, score)`.
+fn best_of(scores: Vec<(u64, u64)>, n: u64) -> Vec<u64> {
+    let left = scores.clone()
+    let out: Vec<u64> = []
+    while out.len() < n && !left.is_empty() {
+        let top = 0u64
+        for k in 1u64..left.len() { if left[k].1 > left[top].1 { top = k } }
+        out.push(left[top].0)
+        ht.util.drop_at(mut left, top)
+    }
+    out
+}
+
+/// Gives the upload slots to the peers that sent us the most lately or, once we have everything, took the most. One slot
+/// goes around, so that new peers get a chance.
+fn Engine.hand_slots(mut e: Engine, i: u64, now: u64) {
+    e.torrents[i].rechoke = now + 10000u64
+    let uid = e.torrents[i].uid
+    let seeding = e.torrents[i].finished()
+    let scores: Vec<(u64, u64)> = []
+    let others: Vec<u64> = []
+    for s in 0u64..e.peers.len() {
+        if !e.peers[s].alive || !e.peers[s].shaken || e.peers[s].torrent != uid || !e.peers[s].wanting { continue }
+        scores.push((s, if seeding { e.peers[s].took } else { e.peers[s].gave }))
+    }
+    let chosen = best_of(scores, e.opts.slots - 1u64)
+    let lucky: Option<u64> = .None
+    for k in 0u64..scores.len() {
+        let s = scores[k].0
+        if chosen.contains(s) { continue }
+        others.push(s)
+        if e.peers[s].id == e.torrents[i].lucky && now < e.torrents[i].lucky_until { lucky = .Some(s) }
+    }
+    if lucky.is_none() && !others.is_empty() {
+        e.turns += 1u64
+        let s = others[e.turns % others.len()]
+        lucky = .Some(s)
+        e.torrents[i].lucky = e.peers[s].id
+        e.torrents[i].lucky_until = now + 30000u64
+    }
+    if lucky is .Some(s) { chosen.push(s) }
+    for s in 0u64..e.peers.len() {
+        if !e.peers[s].alive || !e.peers[s].shaken || e.peers[s].torrent != uid { continue }
+        e.peers[s].gave = 0u64
+        e.peers[s].took = 0u64
+        if chosen.contains(s) { e.unchoke(s) } else { e.choke(s) }
+    }
+}
+
+/// How many of a torrent's upload slots are taken.
+fn Engine.slots_used(e: Engine, i: u64) -> u64 {
+    let n = 0u64
+    for s in 0u64..e.peers.len() { if e.peers[s].alive && e.peers[s].shaken && e.peers[s].torrent == e.torrents[i].uid && !e.peers[s].held { n += 1u64 } }
+    n
 }
 
 /// The first message after the handshake: which pieces we have.
@@ -751,7 +939,7 @@ fn Engine.tell_extensions(mut e: Engine, s: u64, i: u64) {
         .Some(m) => .Some(m.raw_info.len())
         .None => .None
     }
-    ht.wire.write_ext_handshake(mut e.peers[s].outbox, size, e.port, e.torrents[i].private(), 512u32)
+    ht.wire.write_ext_handshake(mut e.peers[s].outbox, size, e.port, e.torrents[i].private() || !e.opts.pex, 512u32)
 }
 
 /// The torrent's pieces became known while this peer was connected.
@@ -804,7 +992,12 @@ fn Engine.message(mut e: Engine, s: u64, m: [u8], now: u64) -> bool needs { std.
         e.fill(i, s, now)
         return body == 0u64
     }
-    if id == ht.wire.MSG_INTERESTED || id == ht.wire.MSG_NOT_INTERESTED { return body == 0u64 }
+    if id == ht.wire.MSG_INTERESTED || id == ht.wire.MSG_NOT_INTERESTED {
+        e.peers[s].wanting = id == ht.wire.MSG_INTERESTED
+        // A free upload slot needn't wait for the next round.
+        if e.peers[s].wanting && e.peers[s].held && e.opts.slots > e.slots_used(i) { e.unchoke(s) }
+        return body == 0u64
+    }
     if id == ht.wire.MSG_HAVE {
         if body != 4u64 { return false }
         let p = ht.util.read_u32_be(m, 1u64).to_u64()
@@ -863,7 +1056,7 @@ fn Engine.message(mut e: Engine, s: u64, m: [u8], now: u64) -> bool needs { std.
     if id == ht.wire.MSG_PORT {
         if body != 2u64 { return false }
         let port = ht.util.read_u16_be(m, 1u64)
-        if port > 0u16 && e.online && !e.torrents[i].private() { e.dht.ping(ht.util.Addr { port, ..e.peers[s].addr }, now) }
+        if port > 0u16 && e.dht_on() && !e.torrents[i].private() { e.dht.ping(ht.util.Addr { port, ..e.peers[s].addr }, now) }
         return true
     }
     if id == ht.wire.MSG_EXTENDED {
@@ -880,7 +1073,7 @@ fn Engine.asked(mut e: Engine, s: u64, i: u64, r: Req) -> bool {
         .None => return true
     }
     if r.len == 0u32 || r.len.to_u64() > BLOCK || r.begin.to_u64() + r.len.to_u64() > size { return false }
-    if !e.torrents[i].ready || !e.torrents[i].have[r.piece.to_u64()] || e.peers[s].wants.len() >= 500u64 {
+    if e.peers[s].held || !e.torrents[i].ready || !e.torrents[i].have[r.piece.to_u64()] || e.peers[s].wants.len() >= 500u64 {
         if e.peers[s].fast { reject(mut e.peers[s].outbox, r) }
         return true
     }
@@ -920,6 +1113,7 @@ fn Engine.serve_uploads(mut e: Engine, now: u64) needs { std.sys.Fs, std.sys.Net
                 e.peers[s].outbox.push_bytes(data)
                 e.peers[s].spoke = now
                 e.torrents[i].up += len
+                e.peers[s].took += len
                 e.dirty = true
                 sent = true
             } else if e.peers[s].fast { reject(mut e.peers[s].outbox, r) }
@@ -931,7 +1125,7 @@ fn Engine.serve_uploads(mut e: Engine, now: u64) needs { std.sys.Fs, std.sys.Net
 
 /// Ten times a second: connections that don't come about, and peers that owe us blocks and went silent.
 fn Engine.time_out(mut e: Engine, s: u64, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
-    let late = if e.peers[s].connecting { now > e.peers[s].since + CONNECT_TIMEOUT_MS }
+    let late = if e.peers[s].connecting { now > e.peers[s].since + e.opts.connect_ms }
         else if !e.peers[s].shaken { now > e.peers[s].since + HANDSHAKE_TIMEOUT_MS }
         else { e.peers[s].in_flight() > 0u64 && now > std.num.max(e.peers[s].fed, e.peers[s].heard) + READ_TIMEOUT_MS || e.peers[s].in_flight() > 0u64 && now > e.peers[s].fed + 60000u64 }
     if late { e.close_peer(s) }
@@ -958,7 +1152,7 @@ fn Engine.tick_peer(mut e: Engine, s: u64, now: u64) needs { std.sys.Fs, std.sys
         e.close_peer(s)
         return
     }
-    if e.peers[s].pex_id != 0u8 && e.torrents[i].meta.is_some() && !e.torrents[i].private() && now > e.peers[s].pexed + 60000u64 {
+    if e.opts.pex && e.peers[s].pex_id != 0u8 && e.torrents[i].meta.is_some() && !e.torrents[i].private() && now > e.peers[s].pexed + 60000u64 {
         e.peers[s].pexed = now
         let uid = e.torrents[i].uid
         let list: Vec<ht.util.Addr> = []
@@ -983,7 +1177,7 @@ fn Engine.extension(mut e: Engine, s: u64, i: u64, id: u8, data: [u8], now: u64)
         return true
     }
     if id == ht.wire.OUR_UT_PEX_ID {
-        if e.torrents[i].private() { return true }
+        if e.torrents[i].private() || !e.opts.pex { return true }
         let found = ht.wire.parse_ut_pex(data)
         for k in 0u64..found.len() { e.offer(i, found[k], PEX) }
         return true
@@ -1071,6 +1265,7 @@ fn Engine.metadata_came(mut e: Engine, i: u64, raw: Vec<u8>, now: u64) needs { s
         }
     }
     let .Some(meta) = move made else { return }
+    for w in 0u64..e.torrents[i].web.len() { meta.web.push(e.torrents[i].web[w].url.clone()) }
     let private = meta.private
     let id = e.torrents[i].hash.to_hex()
     if !ht.util.save_file("${e.dir}\\$id.torrent", meta.torrent_bytes()) {

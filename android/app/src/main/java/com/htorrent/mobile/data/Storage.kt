@@ -187,12 +187,17 @@ class BookmarkStore(context: Context) {
 object Publisher {
     data class Saved(val uri: Uri, val name: String, val path: String)
 
-    /** Into the folder chosen in Settings (SD card, USB…) when it is still available, else into Downloads. */
-    fun publish(context: Context, source: File, fileName: String, mime: String?, categoryFolders: Boolean, tree: String?): Saved {
+    /**
+     * Into the folder chosen in Settings (SD card, USB…) when it is still available, else into Downloads. The app's own
+     * copy goes, unless [keepSource] says it is still needed (for seeding).
+     */
+    fun publish(context: Context, source: File, fileName: String, mime: String?, categoryFolders: Boolean, tree: String?, keepSource: Boolean = false): Saved {
         val treeUri = tree?.let { Uri.parse(it) }
         val allowed = treeUri != null && context.contentResolver.persistedUriPermissions.any { it.uri == treeUri && it.isWritePermission }
-        return if (allowed) publishToTree(context, treeUri!!, source, fileName, mime, categoryFolders)
-        else publish(context, source, fileName, mime, categoryFolders)
+        val saved = if (allowed) publishToTree(context, treeUri!!, source, fileName, mime, categoryFolders)
+        else publishToDownloads(context, source, fileName, mime, categoryFolders)
+        if (!keepSource) source.delete()
+        return saved
     }
 
     private fun mimeOf(fileName: String, mime: String?): String =
@@ -221,7 +226,6 @@ object Publisher {
         resolver.query(doc, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { c ->
             if (c.moveToFirst()) name = c.getString(0) ?: fileName
         }
-        source.delete()
         return Saved(doc, name, "$path/$name")
     }
 
@@ -236,7 +240,7 @@ object Publisher {
         return DocumentsContract.createDocument(resolver, parent, DocumentsContract.Document.MIME_TYPE_DIR, name) ?: parent
     }
 
-    fun publish(context: Context, source: File, fileName: String, mime: String?, categoryFolders: Boolean): Saved {
+    private fun publishToDownloads(context: Context, source: File, fileName: String, mime: String?, categoryFolders: Boolean): Saved {
         val folder = buildString {
             append(Environment.DIRECTORY_DOWNLOADS).append("/HTorrent")
             if (categoryFolders) FileCategory.of(fileName).folder?.let { append('/').append(it) }
@@ -261,8 +265,32 @@ object Publisher {
         resolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)?.use { c ->
             if (c.moveToFirst()) name = c.getString(0) ?: fileName
         }
-        source.delete()
         return Saved(uri, name, "$folder/$name")
+    }
+
+    /** The newest file of this name that the app saved to Downloads. */
+    fun find(context: Context, fileName: String): Uri? = runCatching {
+        val table = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+        context.contentResolver.query(table, arrayOf(MediaStore.MediaColumns._ID), "${MediaStore.MediaColumns.DISPLAY_NAME} = ?", arrayOf(fileName),
+            "${MediaStore.MediaColumns.DATE_ADDED} DESC")?.use { c -> if (c.moveToFirst()) android.content.ContentUris.withAppendedId(table, c.getLong(0)) else null }
+    }.getOrNull()
+
+    /** Whether a saved file is still there: the user may have moved or deleted it in another app. */
+    fun exists(context: Context, uri: Uri): Boolean =
+        runCatching { context.contentResolver.openFileDescriptor(uri, "r")?.use { true } ?: false }.getOrDefault(false)
+
+    /**
+     * Opens a saved file in the phone's own app for it, such as its video player. Without a chooser, so Android uses the
+     * default app, and asks the user (with "Always") when there is none.
+     */
+    fun viewIntent(context: Context, uri: Uri): android.content.Intent {
+        val resolver = context.contentResolver
+        val name = runCatching {
+            resolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        }.getOrNull().orEmpty()
+        val type = com.htorrent.mobile.core.Opening.mimeType(name, runCatching { resolver.getType(uri) }.getOrNull())
+        return android.content.Intent(android.content.Intent.ACTION_VIEW).setDataAndType(uri, type)
+            .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
 
     fun delete(context: Context, uri: String) {

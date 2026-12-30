@@ -2,7 +2,7 @@
 namespace ht.os
 
 pub shareable extern service Win {
-    fn http_start(url: [u8], method: [u8], headers: [u8], body: [u8], timeout_ms: i32, redirects: i32, max: u64) -> u64 = "ht_http_start"
+    fn http_start(url: [u8], method: [u8], headers: [u8], body: [u8], timeout_ms: i32, flags: i32, max: u64) -> u64 = "ht_http_start"
     fn http_done(h: u64) -> i32 = "ht_http_done"
     fn http_status(h: u64) -> i32 = "ht_http_status"
     fn http_len(h: u64) -> u64 = "ht_http_len"
@@ -36,6 +36,18 @@ pub shareable extern service Win {
     fn dns_free(h: u64) = "ht_dns_free"
     fn no_delay(socket: u64) = "ht_no_delay"
     fn peer_of(socket: u64, mut out: [u8]) -> i32 = "ht_peer_of"
+    fn bind_to(adapter: [u8]) = "ht_bind_to"
+    fn bound(mut out: [u8]) -> i32 = "ht_bound"
+    fn adapters(mut out: [u8]) -> u64 = "ht_adapters"
+    fn leave_by(socket: u64, v6: i32) -> i32 = "ht_leave_by"
+    fn connect_by(socket: u64, v6: i32, to: [u8]) -> i32 = "ht_connect_by"
+    fn ask_all(socket: u64, group: u32, port: i32, data: [u8]) = "ht_ask_all"
+    fn stay_awake() = "ht_stay_awake"
+    fn tls_start(ip: u32, port: i32) -> u64 = "ht_tls_start"
+    fn tls_state(h: u64) -> i32 = "ht_tls_state"
+    fn tls_send(h: u64, data: [u8]) -> i32 = "ht_tls_send"
+    fn tls_recv(h: u64, mut out: [u8]) -> u64 = "ht_tls_recv"
+    fn tls_free(h: u64) = "ht_tls_free"
     fn lsd_open(socket: u64, v6: i32) -> i32 = "ht_lsd_open"
     fn lsd_send(socket: u64, v6: i32, data: [u8]) = "ht_lsd_send"
 }
@@ -60,11 +72,11 @@ pub fn dns_poll(h: u64, port: u16) -> Option<Vec<ht.util.Addr>> needs { Win } {
 
 /// Windows' own dialogs. `text` is the folder a file dialog opens in, or the message.
 @derive(Copy, Eq)
-pub enum Dialog { Torrents, Folder, Error, Info, Confirm }
+pub enum Dialog { Torrents, Folder, Error, Info, Confirm, Program }
 
 /// Opens a dialog over the active window; poll it with `dialog_poll`. 0 when it could not open.
 pub fn dialog(d: Dialog, title: str, text: str) -> u64 needs { Win } {
-    let kind = match d { .Torrents => 0i32, .Folder => 1i32, .Error => 2i32, .Info => 3i32, .Confirm => 4i32 }
+    let kind = match d { .Torrents => 0i32, .Folder => 1i32, .Error => 2i32, .Info => 3i32, .Confirm => 4i32, .Program => 5i32 }
     Win.dialog_start(kind, title, text)
 }
 
@@ -86,6 +98,17 @@ pub fn clipboard() -> str needs { Win } {
     std.text.from_utf8_lossy(raw[0u64..n])
 }
 
+/// Who may answer a request.
+@derive(Copy, Eq)
+pub enum Reach {
+    /// Anyone; through the chosen network adapter, except on this computer.
+    Any
+    /// Only the internet, for addresses that a torrent names. What they redirect to is checked too.
+    Public
+    /// Only a device on this network, by any adapter: a TV.
+    Lan
+}
+
 pub struct HttpRequest {
     pub url: str
     pub method: str = "GET"
@@ -95,6 +118,9 @@ pub struct HttpRequest {
     pub timeout_ms: i32 = 15000i32
     pub redirects: bool = true
     pub max: u64 = 2097152u64
+    pub reach: Reach = .Any
+    /// Ask for the bytes as they are, for a part of a file.
+    pub raw: bool = false
 }
 
 pub struct HttpReply {
@@ -114,7 +140,10 @@ pub fn HttpReply.problem(r: HttpReply) -> str {
 
 /// Starts a request; 0 when it could not start. Poll it with `http_poll`.
 pub fn http_begin(q: HttpRequest) -> u64 needs { Win } {
-    Win.http_start(q.url, q.method, q.headers, q.body, q.timeout_ms, if q.redirects { 1i32 } else { 0i32 }, q.max)
+    let flags = if q.redirects { 1i32 } else { 0i32 }
+    if q.raw { flags += 2i32 }
+    flags += match q.reach { .Any => 0i32, .Public => 4i32, .Lan => 8i32 }
+    Win.http_start(q.url, q.method, q.headers, q.body, q.timeout_ms, flags, q.max)
 }
 
 /// The reply once the request ended (its handle is then used up), or `.None` while it runs.
@@ -138,6 +167,8 @@ pub fn http_poll(h: u64) -> Option<HttpReply> needs { Win } {
 priv fn http_error(status: i32) -> str {
     match status {
         -1i32 => "The reply is too large"
+        -2i32 => "The chosen network adapter is not connected"
+        -3i32 => "The address is not allowed"
         -12002i32 => "Timed out"
         -12007i32 => "The server name was not found"
         -12029i32 => "Could not connect"
@@ -158,6 +189,16 @@ pub fn http(q: HttpRequest) -> HttpReply needs { Win, std.tasks.Tasks, std.sys.C
             .None => std.tasks.sleep(std.time.millis(15i64)) ?? ()
         }
     }
+}
+
+/// The connected network adapters, by the names Windows shows.
+pub fn adapters() -> Vec<str> needs { Win } {
+    let raw = Vec.filled<u8>(16384u64, 0u8)
+    let n = Win.adapters(mut raw.slice_mut(0u64, 16384u64))
+    let out: Vec<str> = []
+    for line in ht.util.lines(std.text.from_utf8_lossy(raw[0u64..n])) { if !line.is_empty() { out.push(line.clone()) } }
+    out.sort()
+    out
 }
 
 @derive(Copy, Eq)

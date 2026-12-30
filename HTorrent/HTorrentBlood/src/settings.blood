@@ -243,6 +243,38 @@ pub struct Settings {
     pub ip_filter: str = ""
     /// New .torrent files saved in this folder are added by themselves; blank for off.
     pub watch: str = ""
+    /// The program that plays streams; blank for HTorrentPlayer.
+    pub player: str = ""
+    /// How much of a stream is fetched first ahead of the player.
+    pub ahead_mib: u64 = 32u64
+    pub crypt: ht.engine.Crypt = .Allow
+    pub dht: bool = true
+    pub lsd: bool = true
+    pub pex: bool = true
+    pub upnp: bool = true
+    /// The one network adapter that carries everything, as Windows names it; blank for any.
+    pub adapter: str = ""
+    /// Download from the web servers that torrents name.
+    pub web_seeds: bool = true
+    /// Connections for one torrent, and for all of them.
+    pub peers_each: u64 = 80u64
+    pub peers_total: u64 = 250u64
+    pub connect_s: u64 = 3u64
+    /// Torrents that download, and that seed, at the same time; 0 for no limit.
+    pub downloads: u64 = 0u64
+    pub seeds: u64 = 0u64
+    /// Peers of a torrent that are sent data at the same time; 0 for everyone.
+    pub slots: u64 = 0u64
+}
+
+fn crypt_name(c: ht.engine.Crypt) -> str { match c { .Off => "off", .Allow => "allow", .Prefer => "prefer", .Require => "require" } }
+
+fn crypt_of(name: str) -> ht.engine.Crypt { if name == "off" { .Off } else if name == "prefer" { .Prefer } else if name == "require" { .Require } else { .Allow } }
+
+/// The full path of a program, or `.None`.
+pub fn clean_program(raw: str) -> Option<str> {
+    let path = clean_folder(raw) ?? return .None
+    if ht.util.ascii_lower(path).ends_with(".exe") { .Some(path) } else { .None }
 }
 
 pub fn is_web(url: str) -> bool {
@@ -300,6 +332,21 @@ pub fn load(file: str, default_folder: str, random: u64) -> Settings needs { std
         tracker_list: p.web("trackerListUrl")
         ip_filter: p.web("ipFilterUrl")
         watch: clean_folder(p.get("watchFolder") ?? "") ?? ""
+        player: clean_program(p.get("playerPath") ?? "") ?? ""
+        ahead_mib: p.num("streamAheadMiB", 4u64, 512u64) ?? 32u64
+        crypt: crypt_of(p.get("encryption") ?? "")
+        dht: p.flag("dht", true)
+        lsd: p.flag("localDiscovery", true)
+        pex: p.flag("peerExchange", true)
+        upnp: p.flag("portForwarding", true)
+        adapter: (p.get("networkAdapter") ?? "").trim().clone()
+        web_seeds: p.flag("webSeeds", true)
+        peers_each: p.num("peersPerTorrent", 1u64, 1000u64) ?? 80u64
+        peers_total: p.num("peersTotal", 1u64, 2000u64) ?? 250u64
+        connect_s: p.num("connectTimeoutSeconds", 1u64, 60u64) ?? 3u64
+        downloads: p.num("activeDownloads", 0u64, 1000u64) ?? 0u64
+        seeds: p.num("activeSeeds", 0u64, 1000u64) ?? 0u64
+        slots: p.num("uploadSlots", 0u64, 1000u64) ?? 0u64
     }
 }
 
@@ -317,6 +364,21 @@ pub fn save(file: str, s: Settings) -> bool needs { std.sys.Fs } {
     p.set("trackerListUrl", s.tracker_list)
     p.set("ipFilterUrl", s.ip_filter)
     p.set("watchFolder", s.watch)
+    p.set("playerPath", s.player)
+    p.set("streamAheadMiB", "${s.ahead_mib}")
+    p.set("encryption", crypt_name(s.crypt))
+    p.set("dht", "${s.dht}")
+    p.set("localDiscovery", "${s.lsd}")
+    p.set("peerExchange", "${s.pex}")
+    p.set("portForwarding", "${s.upnp}")
+    p.set("networkAdapter", s.adapter)
+    p.set("webSeeds", "${s.web_seeds}")
+    p.set("peersPerTorrent", "${s.peers_each}")
+    p.set("peersTotal", "${s.peers_total}")
+    p.set("connectTimeoutSeconds", "${s.connect_s}")
+    p.set("activeDownloads", "${s.downloads}")
+    p.set("activeSeeds", "${s.seeds}")
+    p.set("uploadSlots", "${s.slots}")
     ht.util.save_file(file, p.store("HTorrent settings"))
 }
 
@@ -336,6 +398,21 @@ pub struct Form {
     pub tracker_list: str = ""
     pub ip_filter: str = ""
     pub watch: str = ""
+    pub player: str = ""
+    pub ahead: str = ""
+    pub crypt: ht.engine.Crypt = .Allow
+    pub dht: bool = true
+    pub lsd: bool = true
+    pub pex: bool = true
+    pub upnp: bool = true
+    pub adapter: str = ""
+    pub web_seeds: bool = true
+    pub peers_each: str = ""
+    pub peers_total: str = ""
+    pub connect: str = ""
+    pub downloads: str = ""
+    pub seeds: str = ""
+    pub slots: str = ""
 }
 
 /// "1.50" as "1.5", "2.00" as "2".
@@ -350,12 +427,21 @@ pub fn Form.of(s: Settings) -> Form {
         folder: s.folder.clone(), down: "${s.down_kib}", up: "${s.up_kib}", start_new: s.start_new, resume: s.resume,
         port: "${s.port}", ratio: ratio_text(s.ratio), minutes: "${s.minutes}", public_trackers: s.public_trackers,
         tracker_list: s.tracker_list.clone(), ip_filter: s.ip_filter.clone(), watch: s.watch.clone(),
+        player: s.player.clone(), ahead: "${s.ahead_mib}", crypt: s.crypt, dht: s.dht, lsd: s.lsd, pex: s.pex, upnp: s.upnp,
+        adapter: s.adapter.clone(), web_seeds: s.web_seeds,
+        peers_each: "${s.peers_each}", peers_total: "${s.peers_total}", connect: "${s.connect_s}", downloads: "${s.downloads}",
+        seeds: "${s.seeds}", slots: "${s.slots}",
     }
 }
 
 fn whole(text: str, max: u64) -> Option<u64> {
     let v = std.num.parse_u64(text.trim()) ?? return .None
     if v > max { .None } else { .Some(v) }
+}
+
+fn between(text: str, least: u64, most: u64) -> Option<u64> {
+    let v = whole(text, most) ?? return .None
+    if v < least { .None } else { .Some(v) }
 }
 
 /// The checked settings, or what to tell the user.
@@ -376,6 +462,21 @@ pub fn Form.check(f: Form) -> (Settings, str) {
     s.ip_filter = f.ip_filter.trim().clone()
     if !s.ip_filter.is_empty() && !is_web(s.ip_filter) { return (s, "The blocklist address must start with https:// or http://.") }
     if !f.watch.trim().is_empty() { s.watch = clean_folder(f.watch) ?? return (s, "Enter a valid watch folder.") }
+    if !f.player.trim().is_empty() { s.player = clean_program(f.player) ?? return (s, "Enter the full path of the player's .exe file, or leave it empty for HTorrentPlayer.") }
+    s.ahead_mib = between(f.ahead, 4u64, 512u64) ?? return (s, "Enter 4 to 512 MiB to fetch ahead of the player.")
+    s.peers_each = between(f.peers_each, 1u64, 1000u64) ?? return (s, "Enter 1 to 1000 connections for each torrent.")
+    s.peers_total = between(f.peers_total, 1u64, 2000u64) ?? return (s, "Enter 1 to 2000 connections for all torrents.")
+    s.connect_s = between(f.connect, 1u64, 60u64) ?? return (s, "Enter 1 to 60 seconds to wait for a connection.")
+    s.downloads = whole(f.downloads, 1000u64) ?? return (s, "Enter the number of active downloads, or 0 for no limit.")
+    s.seeds = whole(f.seeds, 1000u64) ?? return (s, "Enter the number of active seeding torrents, or 0 for no limit.")
+    s.slots = whole(f.slots, 1000u64) ?? return (s, "Enter the number of upload slots, or 0 for no limit.")
+    s.crypt = f.crypt
+    s.dht = f.dht
+    s.lsd = f.lsd
+    s.pex = f.pex
+    s.upnp = f.upnp
+    s.adapter = f.adapter.trim().clone()
+    s.web_seeds = f.web_seeds
     s.start_new = f.start_new
     s.resume = f.resume
     s.public_trackers = f.public_trackers

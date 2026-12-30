@@ -33,6 +33,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.automirrored.outlined.InsertDriveFile
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.MusicNote
@@ -109,6 +110,7 @@ fun categoryIcon(c: FileCategory): ImageVector = when (c) {
 
 @Composable
 fun DownloadsScreen(items: List<DownloadItem>, ui: UiState, onOpenBrowser: () -> Unit) {
+    val context = LocalContext.current
     var view by rememberSaveable { mutableStateOf(View.ALL) }
     var category by rememberSaveable { mutableStateOf<FileCategory?>(null) }
     var searching by rememberSaveable { mutableStateOf(false) }
@@ -193,6 +195,7 @@ fun DownloadsScreen(items: List<DownloadItem>, ui: UiState, onOpenBrowser: () ->
                             item, selected = item.id in selected, selecting = selecting,
                             onClick = { if (selecting) selected = selected.toggle(item.id) else ui.detailId = item.id },
                             onLongClick = { selected = selected.toggle(item.id) },
+                            onOpen = { open(context, it) { m -> ui.message = m } },
                         )
                     }
                 }
@@ -264,7 +267,7 @@ fun statusText(item: DownloadItem): String = when (item.status) {
 }
 
 @Composable
-fun DownloadRow(item: DownloadItem, selected: Boolean = false, selecting: Boolean = false, onLongClick: () -> Unit = {}, onClick: () -> Unit) {
+fun DownloadRow(item: DownloadItem, selected: Boolean = false, selecting: Boolean = false, onLongClick: () -> Unit = {}, onOpen: (DownloadItem) -> Unit = {}, onClick: () -> Unit) {
     val color = categoryColor(item.category)
     Row(
         Modifier.fillMaxWidth()
@@ -296,7 +299,10 @@ fun DownloadRow(item: DownloadItem, selected: Boolean = false, selecting: Boolea
             Status.DOWNLOADING, Status.QUEUED -> IconButton(onClick = { Downloads.pause(item.id) }) { Icon(Icons.Outlined.Pause, tr("Pause")) }
             Status.PAUSED, Status.LATER -> IconButton(onClick = { Downloads.resume(item.id) }) { Icon(Icons.Outlined.PlayArrow, tr("Resume")) }
             Status.FAILED -> IconButton(onClick = { Downloads.retry(item.id) }) { Icon(Icons.Outlined.Refresh, tr("Try again")) }
-            Status.COMPLETE -> {}
+            Status.COMPLETE -> if (item.contentUri != null) IconButton(onClick = { onOpen(item) }) {
+                val label = openLabel(item)
+                Icon(if (label == "Play") Icons.Outlined.PlayArrow else Icons.AutoMirrored.Outlined.OpenInNew, tr(label))
+            }
         }
     }
 }
@@ -377,7 +383,7 @@ fun DetailSheet(item: DownloadItem, onDismiss: () -> Unit, message: (String) -> 
                     Status.PAUSED, Status.LATER -> Button(onClick = { Downloads.resume(item.id) }) { Text(tr("Resume")) }
                     Status.FAILED -> Button(onClick = { Downloads.retry(item.id) }) { Text(tr("Try again")) }
                     Status.COMPLETE -> {
-                        Button(onClick = { open(context, item, message) }) { Text(tr("Open")) }
+                        Button(onClick = { open(context, item, message) }) { Text(tr(openLabel(item))) }
                         FilledTonalButton(onClick = { share(context, item, message) }) { Text(tr("Share")) }
                     }
                 }
@@ -428,14 +434,22 @@ fun DetailSheet(item: DownloadItem, onDismiss: () -> Unit, message: (String) -> 
 }
 
 internal fun open(context: android.content.Context, item: DownloadItem, message: (String) -> Unit) {
-    val uri = item.contentUri?.let { Uri.parse(it) } ?: return message("The file is not available")
-    val type = context.contentResolver.getType(uri) ?: "*/*"
-    val intent = Intent(Intent.ACTION_VIEW).setDataAndType(uri, type).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    runCatching { context.startActivity(Intent.createChooser(intent, tr("Open with"))) }.onFailure { message("No app can open this file") }
+    openFile(context, Downloads.mainUri(item), message)
 }
 
+/** Hands a finished file to the phone's own app for it: its video player, gallery, reader… */
+internal fun openFile(context: android.content.Context, uri: String?, message: (String) -> Unit) {
+    val file = uri?.let { Uri.parse(it) } ?: return message("The file is not available")
+    if (!com.htorrent.mobile.data.Publisher.exists(context, file)) return message("The file was moved or deleted")
+    runCatching { context.startActivity(com.htorrent.mobile.data.Publisher.viewIntent(context, file)) }.onFailure { message("No app can open this file") }
+}
+
+/** "Play" for video and music, "Open" for everything else. */
+internal fun openLabel(item: DownloadItem): String =
+    if (FileCategory.of(item.torrent?.mainFile?.path ?: item.fileName) in listOf(FileCategory.VIDEO, FileCategory.MUSIC)) "Play" else "Open"
+
 internal fun share(context: android.content.Context, item: DownloadItem, message: (String) -> Unit) {
-    val uri = item.contentUri?.let { Uri.parse(it) } ?: return message("The file is not available")
+    val uri = Downloads.mainUri(item)?.let { Uri.parse(it) } ?: return message("The file is not available")
     val intent = Intent(Intent.ACTION_SEND).setType(context.contentResolver.getType(uri) ?: "*/*")
         .putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     runCatching { context.startActivity(Intent.createChooser(intent, tr("Share"))) }

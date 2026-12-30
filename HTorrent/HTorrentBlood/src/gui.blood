@@ -36,6 +36,10 @@ pub enum Menu {
     Category
     /// The search box's right-click menu.
     Query { x: f32, y: f32 }
+    /// The TVs for the file `Gui.cast_file`.
+    Tvs { x: f32, y: f32 }
+    /// The network adapters, in the Settings window.
+    Adapters { x: f32, y: f32 }
 }
 
 /// What the search box's right-click menu does.
@@ -50,11 +54,16 @@ pub enum Tool {
 /// The plain text fields of the dialogs.
 @derive(Copy, Eq)
 pub enum Field {
-    Prompt, Folder, Down, Up, Port, Ratio, Minutes, TrackerList, IpFilter, Watch, IndexerName, IndexerUrl
+    Prompt, Folder, Down, Up, Port, Ratio, Minutes, TrackerList, IpFilter, Watch, IndexerName, IndexerUrl,
+    Player, Ahead, PeersEach, PeersTotal, Connect, Downloads, Seeds, Slots
 }
 
 @derive(Copy, Eq)
-pub enum Box { StartNew, Resume, PublicTrackers }
+pub enum Box { StartNew, Resume, PublicTrackers, Dht, Lsd, Pex, Upnp, WebSeeds }
+
+/// The tabs of the Settings window.
+@derive(Copy, Eq)
+pub enum Page { General, Connection, Torrents, Lists }
 
 pub enum Msg {
     Tick
@@ -70,6 +79,15 @@ pub enum Msg {
     Show(Tab)
     FileOn { ix: u64, on: bool }
     Play(u64)
+    /// Shows the TVs a file can be played on.
+    CastMenu { ix: u64, x: f32, y: f32 }
+    FindTvs
+    /// Plays it on the TV with this id.
+    CastTo(str)
+    CastPause
+    CastStop
+    /// Has everything go through this network adapter; blank for any.
+    Adapter(str)
     Scroll { area: Area, by: f32 }
     ScrollTo { area: Area, at: f32 }
     Find
@@ -89,7 +107,8 @@ pub enum Msg {
     DropIndexer
     Edit { field: Field, text: str }
     Flip(Box)
-    SettingsTab(bool)
+    SettingsTab(Page)
+    Encrypt(ht.engine.Crypt)
     BrowseFor(Field)
     Ok(Win)
     Cancel(Win)
@@ -127,6 +146,7 @@ pub struct Gui {
     pub tab: Tab = .Overview
     pub menu: Menu = .None
     pub menu_for: str = ""
+    pub cast_file: u64 = 0u64
     pub scroll: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     pub out: Vec<Out> = []
     /// The window should read the engine and the board again.
@@ -144,7 +164,7 @@ pub struct Gui {
     pub hits: Vec<ht.search.Hit> = []
     pub hit: str = ""
     pub settings_open: bool = false
-    pub torrents_tab: bool = false
+    pub page: Page = .General
     pub form: ht.settings.Form = ht.settings.Form {}
     pub indexers_open: bool = false
     pub indexers: Vec<ht.settings.Indexer> = []
@@ -188,7 +208,8 @@ pub fn Gui.status_line(g: Gui) -> str {
     let blocked = if g.view.ranges > 0u64 { " | Blocklist: ${g.view.ranges} ranges" } else { "" }
     let engine = if !g.board.notice.is_empty() { g.board.notice.clone() }
         else if !g.view.ready { "Starting engine" }
-        else { "DHT: ${g.view.nodes} nodes | Port: ${g.view.port}$blocked" }
+        else if !g.view.cut.is_empty() { "Nothing is sent: the network adapter \"${g.view.cut}\" is not connected" }
+        else { "DHT: ${if g.view.dht { "${g.view.nodes} nodes" } else { "off" }} | Port: ${g.view.port}$blocked" }
     "Active: $active/${g.view.rows.len()} | Down ${ht.util.format_bytes(down)}/s | Up ${ht.util.format_bytes(up)}/s | $engine"
 }
 
@@ -296,6 +317,24 @@ pub fn on(mut g: Gui, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             let title = if cut > 0u64 { path[(cut + 1u64)..path.len()].clone() } else { path }
             g.out.push(.App(.Stream { url: "http://127.0.0.1:${g.view.api_port}/torrents/${g.selected}/stream/$ix", title }))
         }
+        .CastMenu { ix, x, y } => {
+            g.cast_file = ix
+            g.menu = .Tvs { x, y }
+            g.out.push(.App(.FindTvs))
+        }
+        .FindTvs => g.out.push(.App(.FindTvs))
+        .CastTo(tv) => {
+            g.menu = .None
+            let ix = g.cast_file
+            if ix >= g.view.detail.files.len() || g.view.detail.id != g.selected { return }
+            g.out.push(.App(.Cast { tv, id: g.selected.clone(), file: ix, path: g.view.detail.files[ix].path.clone(), size: g.view.detail.files[ix].size }))
+        }
+        .CastPause => g.out.push(.App(.CastPause))
+        .CastStop => g.out.push(.App(.CastStop))
+        .Adapter(name) => {
+            g.menu = .None
+            g.form.adapter = name
+        }
         .Scroll { area, by } => {
             let at = slot(area)
             g.scroll[at] = std.num.min(std.num.max(g.scroll[at] + by, 0.0), g.count(area).to_f32())
@@ -371,8 +410,18 @@ pub fn on(mut g: Gui, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             .StartNew => g.form.start_new = !g.form.start_new
             .Resume => g.form.resume = !g.form.resume
             .PublicTrackers => g.form.public_trackers = !g.form.public_trackers
+            .Dht => g.form.dht = !g.form.dht
+            .Lsd => g.form.lsd = !g.form.lsd
+            .Pex => g.form.pex = !g.form.pex
+            .Upnp => g.form.upnp = !g.form.upnp
+            .WebSeeds => g.form.web_seeds = !g.form.web_seeds
         }
-        .SettingsTab(t) => g.torrents_tab = t
+        .SettingsTab(p) => g.page = p
+        .Encrypt(c) => g.form.crypt = c
+        .BrowseFor(.Player) => {
+            let at = g.form.player.rfind("\\") ?? 0u64
+            g.out.push(.Dialog { kind: .Program, title: "Select a Player", text: g.form.player[0u64..at].clone(), ask: .Folder(.Player) })
+        }
         .BrowseFor(f) => {
             let from = if f == .Watch { g.form.watch.clone() } else { g.form.folder.clone() }
             g.out.push(.Dialog { kind: .Folder, title: if f == .Watch { "Select Watch Folder" } else { "Select Download Folder" }, text: from, ask: .Folder(f) })
@@ -476,6 +525,14 @@ pub fn Gui.edit(mut g: Gui, field: Field, text: str) {
         .Watch => g.form.watch = t
         .IndexerName => g.new_name = t
         .IndexerUrl => g.new_url = t
+        .Player => g.form.player = t
+        .Ahead => g.form.ahead = t
+        .PeersEach => g.form.peers_each = t
+        .PeersTotal => g.form.peers_total = t
+        .Connect => g.form.connect = t
+        .Downloads => g.form.downloads = t
+        .Seeds => g.form.seeds = t
+        .Slots => g.form.slots = t
     }
 }
 
@@ -490,7 +547,10 @@ fn Gui.close(mut g: Gui, w: Win) {
                 _ => {}
             }
         }
-        .Settings => g.settings_open = false
+        .Settings => {
+            g.settings_open = false
+            if g.menu is .Adapters { .. } { g.menu = .None }
+        }
         .Indexers => {
             g.indexers_open = false
             g.new_open = false
@@ -562,8 +622,9 @@ fn Gui.tool(mut g: Gui, t: Tool) {
         }
         .Settings => {
             g.form = ht.settings.Form.of(g.board.settings)
-            g.torrents_tab = false
+            g.page = .General
             g.settings_open = true
+            g.out.push(.App(.Adapters))
         }
         .StartAll => g.out.push(.Engine(.StartAll))
         .PauseAll => g.out.push(.Engine(.PauseAll))
@@ -805,7 +866,18 @@ fn draw_main(g: Gui, mut v: ui.View<Msg>) {
             v.row("edge", ui.Box { h: ui.Sizing.fixed(1.0), style: edge }) { mut _v => {} }
             let look = v.style(ink(TEXT))
             let hint = fit(mut v, "Download Path: ${g.board.settings.folder}  |  Select a torrent for details; double-click for files", v.width() - 24.0, ink(TEXT).font)
-            v.row("path", ui.Box { h: ui.Sizing.fixed(33.0), align: .Center, pad: ui.Insets { left: 12.0, top: 6.0 } }) { mut v => v.text("t", hint, look) }
+            if g.board.casting.is_empty() {
+                v.row("path", ui.Box { h: ui.Sizing.fixed(33.0), align: .Center, pad: ui.Insets { left: 12.0, top: 6.0 } }) { mut v => v.text("t", hint, look) }
+            } else {
+                let bold = v.style(strong(TEXT))
+                let shown = fit(mut v, g.board.casting, v.width() - 190.0, strong(TEXT).font)
+                v.row("casting", ui.Box { h: ui.Sizing.fixed(33.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 12.0, top: 6.0 } }) { mut v =>
+                    v.text("t", shown, bold)
+                    gap(mut v, "g", 6.0)
+                    small(mut v, "pause", if g.board.cast_paused { "Resume" } else { "Pause" }, !g.board.casting.starts_with("Connecting"), .CastPause)
+                    small(mut v, "stop", "Stop", true, .CastStop)
+                }
+            }
             draw_table(g, mut v)
             draw_details(g, row, mut v)
             status_bar(mut v, g.status_line())
@@ -834,9 +906,18 @@ fn draw_main(g: Gui, mut v: ui.View<Msg>) {
                 Item { text: "Ask Trackers for More Peers", msg: .ForRow(.Reannounce) },
                 Item { text: "Remove Torrent", msg: .ForRow(.Remove) },
             ])
+            .Tvs { x, y } => menu(mut v, x, y, SLIM, tv_items(g))
             _ => {}
         }
     }
+}
+
+fn tv_items(g: Gui) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for t in g.board.tvs { out.push(Item { text: t.label(), msg: .CastTo(t.id.clone()) }) }
+    if g.board.finding { out.push(Item { text: "Looking for TVs...", msg: .Nothing }) }
+    else { out.push(Item { text: if out.is_empty() { "No TV found. Look again" } else { "Look again" }, msg: .FindTvs }) }
+    out
 }
 
 fn row_ink(r: ht.engine.Row) -> u32 {
@@ -847,6 +928,7 @@ fn row_ink(r: ht.engine.Row) -> u32 {
         .Seeding => BLUE
         .Stopped => GRAY
         .Paused => GRAY
+        .Queued => GRAY
         .Error => RED
         _ => 0u32
     }
@@ -976,10 +1058,18 @@ fn draw_files(g: Gui, same: bool, wide: f32, mut v: ui.View<Msg>) {
         let f = g.view.detail.files[i].clone()
         v.row_ix(k, ui.Box { h: ui.Sizing.fixed(28.0), align: .Center, pad: ui.Insets { left: 3.0, right: 6.0 }, gap: 9.0 }) { mut v =>
             tick(mut v, "on", f.on, .FileOn { ix: i, on: !f.on })
-            v.row("path", ui.Box { h: .Fill, align: .Center }) { mut v => line(mut v, "t", f.path, wide - 230.0) }
+            v.row("path", ui.Box { h: .Fill, align: .Center }) { mut v => line(mut v, "t", f.path, wide - 300.0) }
             let size = v.style(ink(HEADER))
             v.text("size", ht.util.format_bytes(f.size), size)
             small(mut v, "play", "Stream", true, .Play(i))
+            let fine = ht.cast.plays(ht.engine.content_type(f.path))
+            small(mut v, "cast", "Cast", fine, .Nothing)
+            if fine {
+                v.on_input_masked(ui.InputMask.of(.Down), { move ev => match ev.kind {
+                    .Down { button, .. } => if button == .Left { .Send(Msg.CastMenu { ix: i, x: ev.rect.x, y: ev.rect.y + ev.rect.h }) } else { .Pass }
+                    _ => .Pass
+                } })
+            }
         }
     }
 }
@@ -1037,6 +1127,10 @@ fn plain(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg) {
 fn finish(mut v: ui.View<Msg>, w: Win) {
     v.key(.Enter, ui.Mods {}, .Ok(w))
     v.key(.Escape, ui.Mods {}, .Cancel(w))
+    finish_row(mut v, w)
+}
+
+fn finish_row(mut v: ui.View<Msg>, w: Win) {
     v.row("finish", ui.Box { gap: 8.0, justify: .End }) { mut v =>
         plain(mut v, "ok", "OK", .Ok(w))
         plain(mut v, "cancel", "Cancel", .Cancel(w))
@@ -1092,49 +1186,130 @@ fn label_column(mut v: ui.View<Msg>, labels: [str]) -> f32 {
     w + 2.0
 }
 
+/// A setting that is one text field.
+fn text_setting(mut v: ui.View<Msg>, key: str, label: str, column: f32, field: Field, value: str) {
+    setting(mut v, key, label, column) { mut v => entry(mut v, field, "field", label, value) }
+}
+
+/// A setting that is a path, with a button that opens Windows' dialog.
+fn path_setting(mut v: ui.View<Msg>, key: str, label: str, column: f32, field: Field, value: str) {
+    setting(mut v, key, label, column) { mut v =>
+        entry(mut v, field, "field", label, value)
+        plain(mut v, "browse", "Browse...", .BrowseFor(field))
+    }
+}
+
 fn draw_settings(g: Gui, mut v: ui.View<Msg>) {
     let f = g.form.clone()
-    sheet(mut v) { mut v =>
-        let panel = v.style(fill(PANEL))
-        v.row("tabs", ui.Box { h: ui.Sizing.fixed(30.0), style: panel }) { mut v =>
-            tab(mut v, "General", !g.torrents_tab, .SettingsTab(false))
-            tab(mut v, "Torrents", g.torrents_tab, .SettingsTab(true))
-        }
-        if !g.torrents_tab {
-            // This tab has little on it, so it stands in the middle of the space the other one needs.
-            v.col("general", ui.Box { gap: 8.0, h: .Fill, justify: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
-                let c = label_column(mut v, ["Download folder", "Download limit (KiB/s, 0 = unlimited)", "Upload limit (KiB/s, 0 = unlimited)"])
-                setting(mut v, "s1", "Download folder", c) { mut v =>
-                    entry(mut v, .Folder, "folder", "Download folder", f.folder)
-                    plain(mut v, "browse", "Browse...", .BrowseFor(.Folder))
-                }
-                setting(mut v, "s2", "Download limit (KiB/s, 0 = unlimited)", c) { mut v => entry(mut v, .Down, "down", "Download limit", f.down) }
-                setting(mut v, "s3", "Upload limit (KiB/s, 0 = unlimited)", c) { mut v => entry(mut v, .Up, "up", "Upload limit", f.up) }
-                check(mut v, "start", "Start new torrents automatically", f.start_new, .Flip(.StartNew))
-                check(mut v, "resume", "Resume active torrents when HTorrent opens", f.resume, .Flip(.Resume))
+    let back = v.style(fill(BACK))
+    v.stack("root", ui.Box { h: .Fill, style: back }) { mut v =>
+        v.col("sheet", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(14.0) }) { mut v =>
+            let panel = v.style(fill(PANEL))
+            v.row("tabs", ui.Box { h: ui.Sizing.fixed(30.0), style: panel }) { mut v =>
+                tab(mut v, "General", g.page == .General, .SettingsTab(.General))
+                tab(mut v, "Connection", g.page == .Connection, .SettingsTab(.Connection))
+                tab(mut v, "Torrents", g.page == .Torrents, .SettingsTab(.Torrents))
+                tab(mut v, "Trackers and Blocklist", g.page == .Lists, .SettingsTab(.Lists))
             }
-        } else {
-            v.col("torrents", ui.Box { gap: 8.0, h: .Fill, justify: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
-                let c = label_column(mut v, ["Incoming port (0 = random each launch)", "Stop seeding at ratio (0 = keep seeding)", "Stop seeding after minutes (0 = keep seeding)"])
-                setting(mut v, "s1", "Incoming port (0 = random each launch)", c) { mut v => entry(mut v, .Port, "port", "Incoming port", f.port) }
-                setting(mut v, "s2", "Stop seeding at ratio (0 = keep seeding)", c) { mut v => entry(mut v, .Ratio, "ratio", "Stop seeding at ratio", f.ratio) }
-                setting(mut v, "s3", "Stop seeding after minutes (0 = keep seeding)", c) { mut v => entry(mut v, .Minutes, "minutes", "Stop seeding after minutes", f.minutes) }
-                hint(mut v, "h3", "Seeding stops at whichever limit comes first. Starting a torrent again after that keeps it seeding until you pause it.")
-                check(mut v, "public", "Add public trackers to public torrents (never to private ones)", f.public_trackers, .Flip(.PublicTrackers))
-                setting(mut v, "s4", "Tracker list address (optional)", c) { mut v => entry(mut v, .TrackerList, "list", "Tracker list address", f.tracker_list) }
-                hint(mut v, "h4", "A plain-text list with one tracker per line, fetched once a day; for example ngosang/trackerslist on GitHub.")
-                setting(mut v, "s5", "IP blocklist address (optional)", c) { mut v => entry(mut v, .IpFilter, "block", "IP blocklist address", f.ip_filter) }
-                hint(mut v, "h5", "Peers in the listed ranges are never connected. P2P, eMule .dat and CIDR lists work, plain or gzip/zip; fetched once a week.")
-                setting(mut v, "s6", "Watch folder (optional)", c) { mut v =>
-                    entry(mut v, .Watch, "watch", "Watch folder", f.watch)
-                    plain(mut v, "browse", "Browse...", .BrowseFor(.Watch))
+            let page = match g.page { .General => "general", .Connection => "connection", .Torrents => "torrents", .Lists => "lists" }
+            v.col(page, ui.Box { gap: 8.0, h: .Fill, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+                match g.page {
+                    .General => draw_general(f, mut v)
+                    .Connection => draw_connection(f, mut v)
+                    .Torrents => draw_limits(f, mut v)
+                    .Lists => draw_lists(f, g.board.lists, mut v)
                 }
-                hint(mut v, "h6", "New .torrent files saved there are added by themselves, checked every 30 seconds.")
-                if !g.board.lists.is_empty() { hint(mut v, "now", "Now: ${g.board.lists}") }
             }
+            // While its menu is open, Escape closes that and not the window.
+            if g.menu is .Adapters { .. } { finish_row(mut v, .Settings) } else { finish(mut v, .Settings) }
         }
-        finish(mut v, .Settings)
+        if g.menu is .Adapters { x, y } { menu(mut v, x, y, SLIM, adapter_items(g)) }
     }
+}
+
+fn adapter_items(g: Gui) -> Vec<Item> {
+    let out: Vec<Item> = [Item { text: "Any adapter", msg: .Adapter("") }]
+    for name in g.board.adapters { out.push(Item { text: name.clone(), msg: .Adapter(name.clone()) }) }
+    let now = g.form.adapter.clone()
+    if !now.is_empty() && !g.board.adapters.contains(now) { out.push(Item { text: "$now (not connected)", msg: .Adapter(now) }) }
+    out
+}
+
+fn draw_general(f: ht.settings.Form, mut v: ui.View<Msg>) {
+    let (folder, down, up, watch) = ("Download folder", "Download limit (KiB/s, 0 = unlimited)", "Upload limit (KiB/s, 0 = unlimited)", "Watch folder (optional)")
+    let (player, ahead) = ("Player for streams (optional)", "Fetch ahead of the player (MiB)")
+    let c = label_column(mut v, [folder.clone(), down.clone(), up.clone(), watch.clone(), player.clone(), ahead.clone()])
+    path_setting(mut v, "folder", folder, c, .Folder, f.folder)
+    text_setting(mut v, "down", down, c, .Down, f.down)
+    text_setting(mut v, "up", up, c, .Up, f.up)
+    check(mut v, "start", "Start new torrents automatically", f.start_new, .Flip(.StartNew))
+    check(mut v, "resume", "Resume active torrents when HTorrent opens", f.resume, .Flip(.Resume))
+    path_setting(mut v, "watch", watch, c, .Watch, f.watch)
+    hint(mut v, "watch-hint", "New .torrent files saved there are added by themselves, checked every 30 seconds.")
+    path_setting(mut v, "player", player, c, .Player, f.player)
+    hint(mut v, "player-hint", "The .exe of a player that opens web addresses, such as VLC. Leave it empty for HTorrentPlayer.")
+    text_setting(mut v, "ahead", ahead, c, .Ahead, f.ahead)
+}
+
+fn draw_connection(f: ht.settings.Form, mut v: ui.View<Msg>) {
+    let (port, each, total, wait) = ("Incoming port (0 = random each launch)", "Connections for each torrent", "Connections for all torrents", "Give up connecting after (seconds)")
+    let c = label_column(mut v, [port.clone(), each.clone(), total.clone(), wait.clone(), "Encryption", "Network adapter"])
+    text_setting(mut v, "port", port, c, .Port, f.port)
+    check(mut v, "upnp", "Forward the port on the router (UPnP)", f.upnp, .Flip(.Upnp))
+    check(mut v, "dht", "Find peers through the DHT", f.dht, .Flip(.Dht))
+    check(mut v, "pex", "Exchange peers with other peers (PEX)", f.pex, .Flip(.Pex))
+    check(mut v, "lsd", "Find peers on the local network", f.lsd, .Flip(.Lsd))
+    hint(mut v, "ways-hint", "Private torrents never use the DHT, peer exchange or the local network, whatever is chosen here.")
+    setting(mut v, "encryption", "Encryption", c) { mut v =>
+        check(mut v, "off", "Off", f.crypt == .Off, .Encrypt(.Off))
+        gap(mut v, "g1", 8.0)
+        check(mut v, "allow", "Allow", f.crypt == .Allow, .Encrypt(.Allow))
+        gap(mut v, "g2", 8.0)
+        check(mut v, "prefer", "Prefer", f.crypt == .Prefer, .Encrypt(.Prefer))
+        gap(mut v, "g3", 8.0)
+        check(mut v, "require", "Require", f.crypt == .Require, .Encrypt(.Require))
+    }
+    hint(mut v, "encryption-hint", match f.crypt {
+        .Off => "Connections are never encrypted. Peers that insist on it can't be reached."
+        .Allow => "Connections are plain, and encrypted for peers that want it."
+        .Prefer => "Connections are encrypted, and plain for peers that can't do it."
+        .Require => "Only encrypted connections. There may be fewer peers. It hides the traffic from some providers' filters, but not your address."
+    })
+    text_setting(mut v, "each", each, c, .PeersEach, f.peers_each)
+    text_setting(mut v, "total", total, c, .PeersTotal, f.peers_total)
+    text_setting(mut v, "wait", wait, c, .Connect, f.connect)
+    check(mut v, "web", "Also download from web servers that a torrent names (web seeds)", f.web_seeds, .Flip(.WebSeeds))
+    setting(mut v, "adapter", "Network adapter", c) { mut v =>
+        plain(mut v, "choose", "${if f.adapter.is_empty() { "Any adapter" } else { f.adapter.clone() }} ▾", .Nothing)
+        v.on_input_masked(ui.InputMask.of(.Down), { move ev => .Send(Msg.Open(.Adapters { x: ev.rect.x, y: ev.rect.y + ev.rect.h })) })
+    }
+    hint(mut v, "adapter-hint", if f.adapter.is_empty() { "Choose your VPN's adapter to send torrents, searches and lists through it alone. When it disconnects, they stop instead of using your normal connection." }
+        else { "Torrents, searches and lists only use this adapter, and stop while it is disconnected. Windows may still look names up over another one." })
+}
+
+fn draw_limits(f: ht.settings.Form, mut v: ui.View<Msg>) {
+    let (downloads, seeds, slots) = ("Active downloads (0 = no limit)", "Active seeding torrents (0 = no limit)", "Upload slots for each torrent (0 = everyone)")
+    let (ratio, minutes) = ("Stop seeding at ratio (0 = keep seeding)", "Stop seeding after minutes (0 = keep seeding)")
+    let c = label_column(mut v, [downloads.clone(), seeds.clone(), slots.clone(), ratio.clone(), minutes.clone()])
+    text_setting(mut v, "downloads", downloads, c, .Downloads, f.downloads)
+    text_setting(mut v, "seeds", seeds, c, .Seeds, f.seeds)
+    hint(mut v, "queue-hint", "Other started torrents wait in the queue and start in the list's order. A download that received nothing for a minute doesn't count, so it can't hold up the rest.")
+    text_setting(mut v, "slots", slots, c, .Slots, f.slots)
+    hint(mut v, "slots-hint", "With a limit, the slots go to the peers that send you the most, and one goes around so new peers get a chance.")
+    text_setting(mut v, "ratio", ratio, c, .Ratio, f.ratio)
+    text_setting(mut v, "minutes", minutes, c, .Minutes, f.minutes)
+    hint(mut v, "seeding-hint", "Seeding stops at whichever limit comes first. Starting a torrent again after that keeps it seeding until you pause it.")
+}
+
+fn draw_lists(f: ht.settings.Form, now: str, mut v: ui.View<Msg>) {
+    let (list, block) = ("Tracker list address (optional)", "IP blocklist address (optional)")
+    let c = label_column(mut v, [list.clone(), block.clone()])
+    check(mut v, "public", "Add public trackers to public torrents (never to private ones)", f.public_trackers, .Flip(.PublicTrackers))
+    text_setting(mut v, "list", list, c, .TrackerList, f.tracker_list)
+    hint(mut v, "list-hint", "A plain-text list with one tracker per line, fetched once a day; for example ngosang/trackerslist on GitHub.")
+    text_setting(mut v, "block", block, c, .IpFilter, f.ip_filter)
+    hint(mut v, "block-hint", "Peers in the listed ranges are never connected. P2P, eMule .dat and CIDR lists work, plain or gzip/zip; fetched once a week.")
+    if !now.is_empty() { hint(mut v, "now", "Now: $now") }
 }
 
 fn draw_indexers(g: Gui, mut v: ui.View<Msg>) {

@@ -30,6 +30,8 @@ pub struct Metainfo {
     pub files: Vec<FileEntry>
     pub tiers: Vec<Vec<str>>
     pub nodes: Vec<(str, u16)>
+    /// Web servers that have the files (BEP 19).
+    pub web: Vec<str>
     pub private: bool
     pub raw_info: Vec<u8>
 }
@@ -90,6 +92,11 @@ pub fn Metainfo.torrent_bytes(m: Metainfo) -> Vec<u8> {
     }
     out.push_str("e4:info")
     out.push_bytes(m.raw_info)
+    if !m.web.is_empty() {
+        out.push_str("8:url-listl")
+        for i in 0u64..m.web.len() { ht.bencode.push_str(mut out, m.web[i]) }
+        out.push_byte('e')
+    }
     out.push_byte('e')
     std.bytes.Bytes.into_vec(move out)
 }
@@ -168,7 +175,21 @@ pub fn parse_torrent(data: [u8]) -> Metainfo fails { MetaError } {
             }
         }
     }
+    if root.dict_get("url-list") is .Some(list) {
+        match list.value {
+            .List(rows) => for i in 0u64..rows.len() { if text_of(rows[i]) is .Some(u) { push_web(mut meta.web, u) } }
+            _ => if text_of(list) is .Some(u) { push_web(mut meta.web, u) }
+        }
+    }
     meta
+}
+
+/// Adds the address of a web server that has the files, if it is one.
+priv fn push_web(mut out: Vec<str>, raw: str) {
+    let url = raw.trim().clone()
+    let u = ht.util.parse_url(url) ?? return
+    if (u.scheme != "http" && u.scheme != "https") || url.len() > 2048u64 || out.len() >= 50u64 || out.contains(url) { return }
+    out.push(url)
 }
 
 /// The info dictionary alone: from a .torrent file, or sent by peers for a magnet link.
@@ -235,7 +256,7 @@ pub fn parse_info(raw: [u8], tiers: Vec<Vec<str>>) -> Metainfo fails { MetaError
     Metainfo {
         info_hash: ht.util.InfoHash { bytes: std.crypto.sha1(raw) },
         name, piece_length: plen.to_u32(), total_length: offset, num_pieces: pieces.to_u32(),
-        piece_hashes: move hashes, files: move files, tiers: tiers.clone(), nodes: [], private, raw_info: raw.to_vec(),
+        piece_hashes: move hashes, files: move files, tiers: tiers.clone(), nodes: [], web: [], private, raw_info: raw.to_vec(),
     }
 }
 
@@ -243,6 +264,8 @@ pub struct Magnet {
     pub info_hash: ht.util.InfoHash
     pub name: Option<str>
     pub trackers: Vec<str>
+    /// Web servers that have the files (`ws=`).
+    pub web: Vec<str>
     /// The files to download (`so=`); `.None` means all.
     pub only: Option<Vec<u64>>
 }
@@ -254,6 +277,7 @@ pub fn parse_magnet(link: str) -> Magnet fails { MetaError } {
     let hash: Option<ht.util.InfoHash> = .None
     let name: Option<str> = .None
     let trackers: Vec<str> = []
+    let web: Vec<str> = []
     let only: Option<Vec<u64>> = .None
     let query = text[(q + 1u64)..text.len()].clone()
     let fields = query.split("&")
@@ -269,12 +293,14 @@ pub fn parse_magnet(link: str) -> Magnet fails { MetaError } {
             name = .Some(value)
         } else if key == "tr" && !trackers.contains(value) && trackers.len() < 200u64 {
             trackers.push(value)
+        } else if key == "ws" {
+            push_web(mut web, value)
         } else if key == "so" && only.is_none() {
             only = .Some(parse_selection(value)?)
         }
     }
     let .Some(info_hash) = hash else { fail bad("This engine requires a BitTorrent v1 or hybrid magnet (btih)") }
-    Magnet { info_hash, name, trackers: move trackers, only: move only }
+    Magnet { info_hash, name, trackers: move trackers, web: move web, only: move only }
 }
 
 priv fn parse_selection(text: str) -> Vec<u64> fails { MetaError } {

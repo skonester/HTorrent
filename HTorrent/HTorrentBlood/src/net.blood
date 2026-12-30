@@ -2,25 +2,100 @@
 /// Sockets the engine keeps as plain numbers, so its state can be moved and copied freely.
 namespace ht.net
 
+/// How the engine's traffic leaves this computer: any way, or by one network adapter alone.
+@derive(Copy, Eq)
+pub struct Way {
+    /// One adapter was chosen.
+    pub one: bool = false
+    /// It is connected. While it isn't, nothing may be sent.
+    pub up: bool = true
+    pub has4: bool = true
+    pub has6: bool = true
+    /// Its own addresses.
+    pub ip4: u32 = 0u32
+    pub hi: u64 = 0u64
+    pub lo: u64 = 0u64
+}
+
+pub fn Way.cut(w: Way) -> bool { w.one && !w.up }
+
+/// The chosen adapter as it is now.
+pub fn way() -> Way needs { ht.os.Win } {
+    let raw: [u8; 22] = [0u8; 22]
+    let state = ht.os.Win.bound(mut raw)
+    if state == 0i32 { return Way {} }
+    if state == 2i32 { return Way { one: true, up: false, has4: false, has6: false } }
+    Way {
+        one: true, has4: raw[0] == 1u8, has6: raw[1] == 1u8, ip4: ht.util.read_u32_be(raw, 2u64),
+        hi: ht.util.read_u64_be(raw, 6u64), lo: ht.util.read_u64_be(raw, 14u64),
+    }
+}
+
+/// The address to open a socket on: every one, or the chosen adapter's own. `.None` when it has none of that kind.
+pub fn Way.own(w: Way, v6: bool, port: u16) -> Option<ht.util.Addr> {
+    if w.one && (!w.up || (if v6 { !w.has6 } else { !w.has4 })) { return .None }
+    .Some(if v6 { ht.util.Addr { hi: w.hi, lo: w.lo, port, v6: true } } else { ht.util.Addr.v4(w.ip4, port) })
+}
+
 pub fn close(raw: i32) needs { std.sys.Net } {
     if raw >= 0i32 { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
 }
 
 /// A non-blocking UDP socket on `port` (0 for any), or -1.
-pub fn udp(v6: bool, port: u16) -> i32 needs { std.sys.Net } {
+pub fn udp(w: Way, v6: bool, port: u16) -> i32 needs { std.sys.Net, ht.os.Win } {
+    let own = w.own(v6, port) ?? return -1i32
     let fd = std.sys.Net.socket(if v6 { .V6 } else { .V4 }, .Datagram) ?? return -1i32
-    let addr = if v6 { std.sys.SocketAddr.unspecified_v6(port) } else { std.sys.SocketAddr.unspecified(port) }
     if v6 { std.sys.Net.set_v6_only(fd, true) ?? () }
     let ok = try {
-        std.sys.Net.bind(fd, addr)?
+        std.sys.Net.bind(fd, own.to_socket())?
         std.sys.Net.set_nonblocking(fd, true)?
         true
     } catch { _ => false }
+    if w.one && !leave_by(fd, v6) { ok = false }
     if !ok {
         std.sys.Net.close_quiet(move fd)
         return -1i32
     }
     std.os.into_raw(move fd)
+}
+
+/// Has a socket send by the chosen adapter alone.
+fn leave_by(fd: std.os.Fd, v6: bool) -> bool needs { ht.os.Win } {
+    let ok = std.os.with_win32_socket(fd.borrow(), { s => ht.os.Win.leave_by(s, if v6 { 1i32 } else { 0i32 }) }) ?? 0i32
+    ok != 0i32
+}
+
+/// Starts connecting; the socket, or -1.
+pub fn connect(w: Way, to: ht.util.Addr) -> i32 needs { std.sys.Net, ht.os.Win } {
+    if !w.one {
+        let started: Option<std.os.TcpConnectStart> = try { .Some(std.sys.Net.connect_start(to.to_socket())?) } catch { _ => .None }
+        let .Some(st) = move started else { return -1i32 }
+        return match move st {
+            .Connected(f) => std.os.into_raw(move f)
+            .InProgress(f) => std.os.into_raw(move f)
+        }
+    }
+    if w.own(to.v6, 0u16).is_none() { return -1i32 }
+    let fd = std.sys.Net.socket(if to.v6 { .V6 } else { .V4 }, .Stream) ?? return -1i32
+    let raw = std.bytes.Bytes.with_capacity(18u64)
+    if to.v6 { raw.push_u64_be(to.hi) } else { raw.push_u64_be(0u64) }
+    raw.push_u64_be(to.lo)
+    raw.push_u16_be(to.port)
+    let ready = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }
+    let ok = if ready { std.os.with_win32_socket(fd.borrow(), { s => ht.os.Win.connect_by(s, if to.v6 { 1i32 } else { 0i32 }, raw) }) ?? 0i32 } else { 0i32 }
+    if ok == 0i32 {
+        std.sys.Net.close_quiet(move fd)
+        return -1i32
+    }
+    std.os.into_raw(move fd)
+}
+
+/// Asks every network this computer is on, by multicast.
+pub fn ask_all(raw: i32, group: u32, port: u16, data: [u8]) needs { ht.os.Win } {
+    if raw < 0i32 { return }
+    let fd = std.os.from_raw(raw)
+    let _ = std.os.with_win32_socket(fd.borrow(), { s => ht.os.Win.ask_all(s, group, port.to_i32(), data) })
+    let _ = std.os.into_raw(move fd)
 }
 
 pub fn port_of(raw: i32) -> u16 needs { std.sys.Net } {

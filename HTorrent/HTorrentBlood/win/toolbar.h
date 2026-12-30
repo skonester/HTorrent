@@ -1,4 +1,4 @@
-/* The toolbar icons, 10 of 22 x 22 pixels, RGB. Made from HTorrentCompose/src/main/resources/halite-toolbar.bmp,
+/* The toolbar icons, 10 of 22 x 22 pixels, RGB. Made from icon/halite-toolbar.bmp,
  * Halite artwork; see HALITE-NOTICE.md. */
 #define TOOLBAR_ICONS 10
 static const uint8_t toolbar_rgb[TOOLBAR_ICONS * 22 * 22 * 3] = {

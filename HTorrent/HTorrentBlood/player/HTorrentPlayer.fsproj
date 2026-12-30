@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>HTorrentPlayer</RootNamespace>
+    <AssemblyName>HTorrentPlayer</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>..\icon\HTorrent.ico</ApplicationIcon>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+
+    <!-- InfiniFrame pulls in the whole ASP.NET Core framework. Partial trimming drops the unused framework
+         assemblies (~109 MB -> ~39 MB) and leaves F#/InfiniFrame untouched; the window messages use reflection JSON. -->
+    <PublishTrimmed>true</PublishTrimmed>
+    <TrimMode>partial</TrimMode>
+    <JsonSerializerIsReflectionEnabledByDefault>true</JsonSerializerIsReflectionEnabledByDefault>
+
+    <!-- Assembly / EXE metadata — this is what Windows shows in Properties -->
+    <Product>HTorrentPlayer</Product>
+    <Company>Skonester</Company>
+    <Authors>Skonester</Authors>
+    <Version>2.0.2</Version>
+    <FileVersion>2.0.2.0</FileVersion>
+    <AssemblyVersion>2.0.2.0</AssemblyVersion>
+    <Copyright>Copyright © 2026 Skonester</Copyright>
+    <Description>HTorrentPlayer - Streaming media player for HTorrent</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="PlayerWindow.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="InfiniLore.InfiniFrame" Version="0.12.0" />
+    <PackageReference Include="InfiniLore.InfiniFrame.Shared" Version="0.12.0" />
+    <!-- InfiniFrame 0.12.0 brings in 10.0.7, which has a known vulnerability (GHSA-rqwp-67g9-2w53). Remove this once InfiniFrame uses a fixed version. -->
+    <PackageReference Include="Microsoft.Extensions.Validation" Version="10.0.16" />
+  </ItemGroup>
+
+  <!-- The page is loaded from disk next to the EXE; the icons are shared with HTorrent itself. -->
+  <ItemGroup>
+    <Content Include="web\**" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\icon\HTorrent.ico" Link="web\icon.ico" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\icon\htorrent-icon.png" Link="web\icon.png" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\icon\HTorrent.png" Link="web\logo.png" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

@@ -21,6 +21,13 @@ pub enum Do {
     /// Open a web page.
     Browse(str)
     /// `on` has one flag for each of the board's sources.
+    /// Reads the network adapters again, for the Settings window.
+    Adapters
+    FindTvs
+    /// Plays a file of a torrent on the TV with this id.
+    Cast { tv: str, id: str, file: u64, path: str, size: u64 }
+    CastPause
+    CastStop
     Search { text: str, category: ht.search.Category, on: Vec<bool> }
     Download(ht.search.Hit)
     /// Something the engine reported, for the error log.
@@ -38,6 +45,13 @@ pub struct Board {
     pub errors: Vec<str> = []
     /// Grows whenever the window should come to the front.
     pub raise: u64 = 0u64
+    pub adapters: Vec<str> = []
+    pub tvs: Vec<ht.cast.Tv> = []
+    /// Still looking for TVs.
+    pub finding: bool = false
+    /// What plays on which TV; blank for nothing.
+    pub casting: str = ""
+    pub cast_paused: bool = false
     pub indexers: Vec<ht.settings.Indexer> = []
     pub sources: Vec<ht.search.Source> = []
     pub searching: bool = false
@@ -91,6 +105,17 @@ struct Job {
     goal: Goal
 }
 
+/// A film on its way to a TV, or playing there.
+struct Showing {
+    tv: ht.cast.Tv
+    film: ht.cast.Film
+    /// The part of the address that nobody can guess.
+    key: str
+    /// `.None` until the engine opened the way to the file.
+    cast: Option<ht.cast.Cast>
+    since: u64
+}
+
 struct App {
     /// `HTorrent` in the roaming folder.
     dir: str
@@ -107,6 +132,11 @@ struct App {
     waiting: Vec<str>
     failed: Vec<str>
     player: str
+    finder: ht.cast.Finder
+    showing: Option<Showing>
+    /// TVs that were told to stop, and when to hang up at the latest.
+    leaving: Vec<(ht.cast.Cast, u64)>
+    awake: u64
 }
 
 pub struct Start {
@@ -126,7 +156,12 @@ pub fn log(source: str, text: str) needs { std.sys.Stdio, std.sys.Clock } {
 }
 
 pub fn options_of(s: ht.settings.Settings, listed: Vec<str>) -> ht.engine.Options {
-    ht.engine.Options { down: s.down_kib * 1024u64, up: s.up_kib * 1024u64, seed_ratio: s.ratio, seed_minutes: s.minutes, extra: extra_of(s, listed) }
+    ht.engine.Options {
+        down: s.down_kib * 1024u64, up: s.up_kib * 1024u64, seed_ratio: s.ratio, seed_minutes: s.minutes, extra: extra_of(s, listed),
+        crypt: s.crypt, dht: s.dht, lsd: s.lsd, pex: s.pex, upnp: s.upnp, peers_each: s.peers_each, peers_total: s.peers_total,
+        connect_ms: s.connect_s * 1000u64, downloads: s.downloads, seeds: s.seeds, slots: s.slots, ahead: s.ahead_mib * 1048576u64,
+        adapter: s.adapter.clone(), web: s.web_seeds,
+    }
 }
 
 fn extra_of(s: ht.settings.Settings, listed: Vec<str>) -> Vec<str> {
@@ -152,6 +187,8 @@ pub fn with_app(s: Start, body: |Handle| -> ()) needs { std.sys.Fs, std.sys.Net,
     defer std.sync.Shared.release_mutex(move board)
     let acts = std.sync.Channel.unbounded<Do>()
     defer std.sync.Channel.release(move acts)
+    // Before anything can be sent.
+    ht.os.Win.bind_to(settings.adapter)
     let setup = ht.engine.Setup {
         dir: "$dir\\session", root: settings.folder.clone(), port: settings.port.to_u16(), resume: settings.resume, online: s.online,
         options: options_of(settings, listed),
@@ -161,7 +198,7 @@ pub fn with_app(s: Start, body: |Handle| -> ()) needs { std.sys.Fs, std.sys.Net,
             scope {
                 let a = App {
                     dir: dir.clone(), exe: s.exe.clone(), settings: settings.clone(), jobs: [], listed: listed.clone(), ranges: 0u64, notice_until: 0u64,
-                    next_watch: 0u64, next_lists: 0u64, gen: 0u64, waiting: [], failed: [], player: "",
+                    next_watch: 0u64, next_lists: 0u64, gen: 0u64, waiting: [], failed: [], player: "", finder: ht.cast.Finder.idle(), showing: .None, leaving: [], awake: 0u64,
                 }
                 let args = s.args.clone()
                 // A task can't take a whole `Link`, only its parts.
@@ -217,7 +254,8 @@ fn App.run(mut a: App, rx: std.sync.Receiver<Do>, board: std.sync.Shared<std.syn
     a.next_lists = begun + 20000u64
     loop {
         // Requests under way are looked at often, an idle worker rarely.
-        let wait = if a.jobs.is_empty() { 100000000u64 } else { 20000000u64 }
+        let quiet = a.jobs.is_empty() && !a.finder.busy() && a.showing.is_none() && a.leaving.is_empty()
+        let wait = if quiet { 100000000u64 } else { 20000000u64 }
         match rx.recv_timeout(wait) {
             .Ok(d) => a.act(board, link, d.clone())
             .Err(.Timeout) => {}
@@ -229,6 +267,7 @@ fn App.run(mut a: App, rx: std.sync.Receiver<Do>, board: std.sync.Shared<std.syn
             put(board, { mut b => b.raise += 1u64 })
         }
         a.collect(board, link)
+        a.turn_cast(board, link, now)
         if now >= a.next_watch {
             a.next_watch = now + 30000u64
             a.scan_watch(link)
@@ -243,6 +282,7 @@ fn App.run(mut a: App, rx: std.sync.Receiver<Do>, board: std.sync.Shared<std.syn
         }
     }
     bridge.close()
+    a.leave_tv(board, link)
 }
 
 /// Magnet links and .torrent files from the command line or another launch.
@@ -290,7 +330,7 @@ fn App.fetch(mut a: App, url: str, move goal: Goal) needs { ht.os.Win } {
     a.jobs.push(Job { handle: ht.os.http_begin(q), url: url.clone(), goal: move goal })
 }
 
-fn App.act(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.engine.Link, move d: Do) needs { std.sys.Fs, std.sys.Random, ht.os.Win, std.sys.Clock, std.sys.Stdio } {
+fn App.act(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.engine.Link, move d: Do) needs { std.sys.Fs, std.sys.Net, std.sys.Random, ht.os.Win, std.sys.Clock, std.sys.Stdio } {
     match move d {
         .AddFiles(paths) => for p in paths { a.add_file(board, link, p) }
         .AddLink(text) => a.add_link(board, link, text)
@@ -316,6 +356,25 @@ fn App.act(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.e
         .CopyMagnet(text) => a.notice(board, if ht.os.Win.copy_text(text) != 0i32 { "Magnet link copied" } else { "Could not copy the magnet link" })
         .Stream { url, title } => a.stream(url, title)
         .Browse(url) => if ht.os.Win.browse(url) == 0i32 { put(board, { mut b => b.search_status = "Could not open browser" }) }
+        .Adapters => {
+            let list = ht.os.adapters()
+            put(board, { mut b => b.adapters = list.clone() })
+        }
+        .FindTvs => {
+            a.finder.start(ht.engine.mono_ms())
+            put(board, { mut b => b.finding = true })
+        }
+        .Cast { tv, id, file, path, size } => a.show_on(board, link, tv, id, file, path, size)
+        .CastPause => if a.showing is .Some(s) {
+            let kept = s.clone()
+            if kept.cast is .Some(c) {
+                let told = c.clone()
+                told.pause()
+                kept.cast = .Some(told)
+            }
+            a.showing = .Some(kept)
+        }
+        .CastStop => a.end_show(board, link)
         .Search { text, category, on } => a.search(board, text, category, on)
         .Download(hit) => {
             let to = hit.link()
@@ -346,12 +405,14 @@ fn App.save(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.
     let lists = s.tracker_list != a.settings.tracker_list || s.ip_filter != a.settings.ip_filter
     let port = s.port != a.settings.port
     a.settings = s.clone()
+    ht.os.Win.bind_to(s.adapter)
     link.send(.DefaultRoot(s.folder.clone()))
     link.send(.Set(options_of(s, a.listed)))
     put(board, { mut b => b.settings = s.clone() })
     a.describe_lists(board)
     if lists { a.refresh_lists(board, link, true) }
     if port { a.notice(board, "The new port is used after HTorrent restarts") }
+    if !s.player.is_empty() && ht.os.file_info(s.player).is_none() { a.problem(board, "The player ${s.player} was not found, so HTorrentPlayer is used") }
 }
 
 // ---- Tracker list and blocklist ----
@@ -602,6 +663,126 @@ fn App.got_link(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link:
     else { link.send(.AddTorrent { data: r.body.clone(), root: a.settings.folder.clone(), start: a.settings.start_new }) }
 }
 
+// ---- A TV ----
+
+fn App.show_on(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.engine.Link, tv: str, id: str, file: u64, path: str, size: u64) needs { std.sys.Random, ht.os.Win, std.sys.Clock, std.sys.Stdio } {
+    let to: Option<ht.cast.Tv> = .None
+    for t in a.finder.tvs { if t.id == tv { to = .Some(t.clone()) } }
+    let .Some(found) = to else { return }
+    let mime = ht.engine.content_type(path)
+    if !ht.cast.plays(mime) {
+        a.problem(board, "A TV can only play video, music and pictures")
+        return
+    }
+    a.end_show(board, link)
+    let key = std.enc.hex_str(ht.dht.random(16u64))
+    let cut = path.rfind("/")  ?? 0u64
+    let title = if cut > 0u64 { path[(cut + 1u64)..path.len()].clone() } else { path.clone() }
+    let ip = found.ip
+    link.send(.Cast { id: id.clone(), file, tv: ip, key: key.clone() })
+    a.showing = .Some(Showing { tv: found, film: ht.cast.Film { url: "", title, mime, size }, key, cast: .None, since: ht.engine.mono_ms() })
+}
+
+/// Stops what plays on a TV.
+fn App.end_show(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.engine.Link) needs { ht.os.Win } {
+    let was = std.mem.replace(mut a.showing, .None)
+    let .Some(s) = was else { return }
+    if s.cast is .Some(c) {
+        let told = c.clone()
+        told.stop()
+        a.leaving.push((told, ht.engine.mono_ms() + 4000u64))
+    }
+    link.send(.CastOver)
+    put(board, { mut b =>
+        b.casting = ""
+        b.cast_paused = false
+    })
+}
+
+/// Moves the search for TVs and the one that plays on.
+fn App.turn_cast(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.engine.Link, now: u64) needs { std.sys.Net, ht.os.Win, std.sys.Clock, std.sys.Stdio } {
+    if a.finder.busy() {
+        a.finder.tick(now)
+        let tvs = a.finder.tvs.clone()
+        let more = a.finder.busy()
+        put(board, { mut b =>
+            b.tvs = tvs.clone()
+            b.finding = more
+        })
+    }
+    let k = 0u64
+    while k < a.leaving.len() {
+        let (c, until) = a.leaving[k].clone()
+        c.tick(now)
+        if c.stage == .Over || now >= until {
+            c.close()
+            ht.util.drop_at(mut a.leaving, k)
+        } else {
+            a.leaving[k] = (c, until)
+            k += 1u64
+        }
+    }
+    let was = std.mem.replace(mut a.showing, .None)
+    let .Some(s) = was else { return }
+    let why = ""
+    let over = false
+    let stage: ht.cast.Stage = .Starting
+    if s.cast is .Some(c) {
+        let here = c.clone()
+        here.tick(now)
+        stage = here.stage
+        if stage == .Over {
+            over = true
+            why = here.error.clone()
+            here.close()
+            s.cast = .None
+        } else { s.cast = .Some(here) }
+    } else {
+        // The engine opens a socket for this TV alone, and says where.
+        let url = link.cast()
+        if url.contains("/${s.key}/") {
+            s.film.url = url
+            s.cast = .Some(ht.cast.Cast.start(s.tv, s.film, now))
+        } else if now > s.since + 5000u64 {
+            over = true
+            why = "HTorrent could not open a port on the TV's network"
+        }
+    }
+    if now >= a.awake + 30000u64 {
+        a.awake = now
+        ht.os.Win.stay_awake()
+    }
+    let text = if over { "" } else { "${match stage { .Starting => "Connecting", .Paused => "Paused", _ => "Playing" }}: ${s.film.title} on ${s.tv.name}" }
+    put(board, { mut b =>
+        b.casting = text.clone()
+        b.cast_paused = stage == .Paused
+    })
+    if !over {
+        a.showing = .Some(s)
+        return
+    }
+    link.send(.CastOver)
+    if why.is_empty() { a.notice(board, "${s.tv.name} stopped playing") } else { a.problem(board, "${s.tv.name}: $why") }
+}
+
+/// HTorrent closes, so the TV can't go on. It gets a moment to hear that.
+fn App.leave_tv(mut a: App, board: std.sync.Shared<std.sync.Mutex<Board>>, link: ht.engine.Link) needs { std.sys.Net, ht.os.Win, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    if a.finder.busy() { a.finder.stop() }
+    a.end_show(board, link)
+    if a.leaving.is_empty() { return }
+    let until = ht.engine.mono_ms() + 1500u64
+    while !a.leaving.is_empty() && ht.engine.mono_ms() < until {
+        a.turn_cast(board, link, ht.engine.mono_ms())
+        std.tasks.sleep(std.time.millis(20i64)) ?? ()
+    }
+    for k in 0u64..a.leaving.len() {
+        let (c, _until) = a.leaving[k].clone()
+        c.close()
+    }
+    // A Chromecast's last words are sent by a thread of their own.
+    std.tasks.sleep(std.time.millis(150i64)) ?? ()
+}
+
 // ---- The player ----
 
 /// HTorrentPlayer.exe in player\ (installed) or player-out\ (built from source), beside this program or in a folder above.
@@ -619,6 +800,8 @@ pub fn find_player(exe: str) -> str needs { ht.os.Win } {
 }
 
 fn App.stream(mut a: App, url: str, title: str) needs { ht.os.Win } {
+    let own = a.settings.player.clone()
+    if !own.is_empty() && ht.os.file_info(own).is_some() && ht.os.Win.player_start("\"$own\" \"$url\"", "") != 0i32 { return }
     if a.player.is_empty() { a.player = find_player(a.exe) }
     // Windows argument quoting cannot carry quotes or trailing backslashes safely.
     let clean = title.replace("\"", "").replace("\\", "")

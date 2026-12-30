@@ -1,5 +1,5 @@
 // Portions adapted from Dlora (https://github.com/Amitk2108/dlora). Copyright (C) 2026 Amit Kumar and the Dlora contributors.
-// Modified for HTorrent by Skonester on 2026-12-24. Licensed under GPL-3.0; see android/DLORA-NOTICE.md.
+// Modified for HTorrent by Skonester on 2026-12-30. Licensed under GPL-3.0; see android/DLORA-NOTICE.md.
 @file:OptIn(ExperimentalMaterial3Api::class)
 
 package com.htorrent.mobile.ui
@@ -10,6 +10,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +28,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.AddLink
 import androidx.compose.material.icons.outlined.Campaign
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -42,11 +44,13 @@ import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material.icons.outlined.SwapVert
 import androidx.compose.material.icons.outlined.Verified
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -197,6 +201,16 @@ fun TorrentDetailsScreen(id: Long, snackbar: SnackbarHostState, onClose: () -> U
     ) { pad ->
         Column(Modifier.padding(pad).fillMaxSize()) {
             Header(item, info, live)
+            // The point of a finished torrent: its video, song or file, in the phone's own app for it.
+            if (item.status == Status.COMPLETE && item.contentUri != null) Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val label = openLabel(item)
+                Button(onClick = { open(context, item, message) }, modifier = Modifier.weight(1f)) {
+                    Icon(if (label == "Play") Icons.Outlined.PlayArrow else Icons.AutoMirrored.Outlined.OpenInNew, null)
+                    Spacer(Modifier.width(6.dp)); Text(tr(label))
+                }
+                FilledTonalButton(onClick = { share(context, item, message) }) { Icon(Icons.Outlined.Share, null); Spacer(Modifier.width(6.dp)); Text(tr("Share")) }
+            }
             SecondaryTabRow(selectedTabIndex = tab) {
                 val files = info.files.count { !it.pad }
                 val peerCount = live?.optInt("connections") ?: 0
@@ -213,7 +227,8 @@ fun TorrentDetailsScreen(id: Long, snackbar: SnackbarHostState, onClose: () -> U
                         val real = info.files.withIndex().filter { !it.value.pad }
                         items(real, key = { it.index }) { (i, f) ->
                             val received = progress?.optJSONObject(i)?.optLong("received") ?: if (item.status == Status.COMPLETE) f.size else -1L
-                            FileLine(f.path, f.size, received, info.priorities.getOrElse(i) { 4 }, editable = item.status != Status.COMPLETE) { p ->
+                            FileLine(f.path, f.size, received, info.priorities.getOrElse(i) { 4 }, editable = item.status != Status.COMPLETE,
+                                onOpen = if (item.status == Status.COMPLETE && info.priorities.getOrElse(i) { 4 } > 0) ({ openFile(context, Downloads.savedFile(item, f), message) }) else null) { p ->
                                 val next = info.priorities.toMutableList().also { list -> while (list.size < info.files.size) list += 4; list[i] = p }
                                 if (next.withIndex().none { (j, v) -> v > 0 && !info.files[j].pad }) message("Keep at least one file")
                                 else Downloads.setTorrentFiles(id, next)
@@ -385,10 +400,11 @@ private fun Empty(text: String) = Text(text, style = MaterialTheme.typography.bo
 private fun priorityName(p: Int) = when { p <= 0 -> "Skip"; p >= 6 -> "High"; else -> "Normal" }
 
 @Composable
-private fun FileLine(path: String, size: Long, received: Long, priority: Int, editable: Boolean, onPriority: (Int) -> Unit) {
+private fun FileLine(path: String, size: Long, received: Long, priority: Int, editable: Boolean, onOpen: (() -> Unit)?, onPriority: (Int) -> Unit) {
     val tint = categoryColor(FileCategory.of(path))
     var menu by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceContainerLow).padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+    Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(MaterialTheme.colorScheme.surfaceContainerLow)
+        .then(if (onOpen != null) Modifier.clickable(onClick = onOpen) else Modifier).padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(38.dp).clip(RoundedCornerShape(11.dp)).background(tint.copy(alpha = 0.16f)), contentAlignment = Alignment.Center) {
             Icon(categoryIcon(FileCategory.of(path)), null, Modifier.size(20.dp), tint = tint)
@@ -418,7 +434,8 @@ private fun FileLine(path: String, size: Long, received: Long, priority: Int, ed
                     DropdownMenuItem(text = { Text(tr(priorityName(p))) }, onClick = { menu = false; if (priorityName(p) != priorityName(priority)) onPriority(p) })
                 }
             }
-        } else Spacer(Modifier.width(8.dp))
+        } else if (onOpen != null) Icon(Icons.AutoMirrored.Outlined.OpenInNew, tr("Open"), Modifier.padding(horizontal = 12.dp).size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        else Spacer(Modifier.width(8.dp))
     }
 }
 

@@ -10,7 +10,7 @@ interface), so the ideas and code below were rewritten on top of that interface 
 ## Modification notice (GPL-3.0 section 5(a))
 
 The Dlora code used in HTorrent was modified by Skonester for HTorrent. The modifications were made in December 2026
-and were last changed on 2026-12-24. Every adapted source file has a header comment that names Dlora, its copyright
+and were last changed on 2026-12-30. Every adapted source file has a header comment that names Dlora, its copyright
 holders and the date of modification. The table below lists those files and what each one took from Dlora.
 
 The changes, in summary:
@@ -19,8 +19,8 @@ The changes, in summary:
 - Packages and names were changed to HTorrent's.
 - The code was merged into HTorrent's existing download list, settings and UI.
 - HTorrent-only behavior was added, such as feed checks on Wi-Fi only and a cap on automatic downloads per check.
-- The desktop app (Kotlin, outside Android) received its own versions of the blocklist reader, the tracker list and
-  the search sources.
+- The Windows app (written in Blood) received its own versions of the blocklist reader, the tracker list and the
+  search sources.
 
 | HTorrent file | Adapted from Dlora |
 | --- | --- |
@@ -41,6 +41,6 @@ search providers alongside Dlora's, feed checks on Wi-Fi only, and a cap of 10 a
 Not brought over: Dlora's browser (Lightning), ad blocking, app lock, FTP, user scripts and the Room database.
 HTorrent already has its own browser and list storage.
 
-The desktop app (`HTorrent/HTorrentCompose`) uses the same ideas in its own engine: the IP blocklist reader
-(`engine/IpBlocklist.kt`), extra public trackers and a tracker list (`engine/Trackers.kt`), the watch folder (`TorrentEngine.kt`), result merging (`search/TorrentSearch.kt`) and the
-Internet Archive and Torznab sources (`search/Sources.kt`, a copy of the Android file).
+The Windows app (`HTorrent/HTorrentBlood`) uses the same ideas in its own engine: the IP blocklist reader
+(`src/blocklist.blood`), extra public trackers and a tracker list (`src/trackers.blood`), the watch folder
+(`src/app.blood`), and result merging with the Internet Archive and Torznab sources (`src/search.blood`).

@@ -1,0 +1,213 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0.
+/// Web seeds and the chosen network adapter. No torrent data moves in any of these.
+namespace ht.engine
+
+/// A torrent like `make_torrent`'s, with web servers.
+fn with_web(file: Vec<u8>, list: str) -> Vec<u8> {
+    let out = file[0u64..(file.len() - 1u64)].to_vec()
+    let tail: [u8] = "8:url-list${list}e"
+    for b in tail { out.push(b) }
+    out
+}
+
+test "web servers are read from torrents and magnet links, and saved" {
+    let plain = make_torrent([Item { path: "a b/é.bin", data: sample(5000u64, 1u64) }], 16384u64, false)
+    let one = try { ht.metainfo.parse_torrent(with_web(plain, "18:http://example.com"))?.web } catch { _ => [] }
+    assert one == ["http://example.com"]
+    let many = with_web(plain, "l18:http://example.com19:https://example.net18:http://example.com17:ftp://example.come")
+    let none: Vec<str> = []
+    let (kept, again, same) = try {
+        let m = ht.metainfo.parse_torrent(many)?
+        let back = ht.metainfo.parse_torrent(m.torrent_bytes())?
+        (m.web.clone(), back.web.clone(), m.info_hash == back.info_hash && back.info_hash.to_hex() == id_of(plain))
+    } catch { _ => (none.clone(), none.clone(), false) }
+    assert kept == ["http://example.com", "https://example.net"]
+    assert again == kept && same
+    let link = try { ht.metainfo.parse_magnet("magnet:?xt=urn:btih:${id_of(plain)}&ws=https%3A%2F%2Fexample.net%2Ff%2F&ws=file%3A%2F%2F%2Fc")?.web } catch { _ => [] }
+    assert link == ["https://example.net/f/"]
+}
+
+test "a file's address on a web server" {
+    assert web_url("http://x.org/film.mp4", "film.mp4") == "http://x.org/film.mp4"
+    assert web_url("http://x.org/films/", "my film.mp4") == "http://x.org/films/my%20film.mp4"
+    assert web_url("http://x.org/films", "show/a#b/1?.txt") == "http://x.org/films/show/a%23b/1%3f.txt"
+    assert web_url("http://x.org/a b%20c", "f") == "http://x.org/a%20b%20c"
+}
+
+/// An engine with one running torrent, which nobody drives: no peer is asked, and nothing is written.
+fn idle_engine(dir: str, web: str) -> Engine needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let e = Engine.open(offline("$dir\\a", "$dir\\got"))
+    let items: Vec<Item> = [Item { path: "one.bin", data: sample(100000u64, 1u64) }, Item { path: "two.bin", data: sample(50000u64, 2u64) }]
+    let now = mono_ms()
+    let _ = e.add_torrent(with_web(make_torrent(items, 32768u64, false), web), "$dir\\got", true, now) ?? ""
+    e
+}
+
+fn close_all(mut e: Engine) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    while !e.fetches.is_empty() { let _ = e.end_fetch(0u64) }
+    for fd in [e.listen4, e.listen6, e.api, e.cast, e.trackers.sock4, e.trackers.sock6, e.ports.sock] { ht.net.close(fd) }
+}
+
+fn free_pieces(e: Engine) -> u64 {
+    let n = 0u64
+    for p in 0u64..e.torrents[0u64].have.len() { if e.web_free(0u64, p) { n += 1u64 } }
+    n
+}
+
+test "a web server claims pieces, hands on whole blocks, and frees the rest" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, ht.os.Win } {
+        // Nothing listens on port 1, so the request itself fails; the data below is put in by hand.
+        let e = idle_engine(test_dir("web"), "19:http://127.0.0.1:1/")
+        assert e.torrents[0u64].status == .Downloading && free_pieces(e) == 5u64
+        let now = mono_ms()
+        assert e.start_fetch(0u64, 0u64, now)
+        assert free_pieces(e) == 0u64 && e.fetches[0u64].count == 5u64 && e.fetches[0u64].parts.len() == 2u64
+        // Nothing is left for a second one.
+        assert !e.start_fetch(0u64, 0u64, now)
+        // The first file and some: three whole pieces, and nothing of the fourth's last block.
+        let all = sample(100000u64, 1u64)
+        e.fetches[0u64].buf.push_bytes(all)
+        e.hand_on(0u64, 0u64)
+        assert e.jobs.len() == 3u64 && e.fetches[0u64].piece == 3u32
+        assert ht.util.eq_bytes(e.jobs[1u64].buf, all[32768u64..65536u64])
+        let _ = e.end_fetch(0u64)
+        // The two that were not finished can be asked for again.
+        assert free_pieces(e) == 2u64
+        // Bad data costs the server the file, and in the end its use.
+        e.web_lied(0u64, 0u64, 4u32)
+        assert !e.web_has(0u64, 0u64, 4u64) && e.web_has(0u64, 0u64, 0u64) && !e.torrents[0u64].web[0u64].off
+        e.web_lied(0u64, 0u64, 0u32)
+        assert e.torrents[0u64].web[0u64].off
+        close_all(mut e)
+    }
+}
+
+test "a web server that fails is left alone for a while" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, ht.os.Win, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let e = idle_engine(test_dir("web-fails"), "19:http://127.0.0.1:1/")
+        e.feed_web(0u64, mono_ms())
+        assert e.fetches.len() == 1u64
+        for _ in 0u64..1000u64 {
+            e.turn_web(mono_ms())
+            if e.fetches.is_empty() { break }
+            std.tasks.sleep(std.time.millis(10i64)) ?? ()
+        }
+        assert e.fetches.is_empty() && free_pieces(e) == 5u64
+        assert e.torrents[0u64].web[0u64].state.starts_with("not working") && e.torrents[0u64].web[0u64].fails == 1u64
+        e.feed_web(0u64, mono_ms())
+        assert e.fetches.is_empty()
+        e.feed_web(0u64, mono_ms() + 31000u64)
+        assert e.fetches.len() == 1u64
+        close_all(mut e)
+    }
+}
+
+test "a torrent's web address can't reach this network" {
+    provide { std.sys.SystemEnv, ht.os.Win, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        for url in ["http://127.0.0.1:1/", "http://localhost:1/", "http://[::1]:1/", "http://192.168.1.1/", "http://10.0.0.1/", "http://169.254.169.254/", "http://[fe80::1]/", "http://[::ffff:10.0.0.1]/"] {
+            let r = ht.os.http(ht.os.HttpRequest { url: url.clone(), reach: .Public })
+            assert r.status == 0u64 && r.error == "The address is not allowed"
+        }
+        // And what is meant for a TV can't reach the internet.
+        assert ht.os.http(ht.os.HttpRequest { url: "http://1.1.1.1/", reach: .Lan }).error == "The address is not allowed"
+    }
+}
+
+test "without the chosen network adapter nothing is opened or sent" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, ht.os.Win, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        ht.os.Win.bind_to("no such adapter")
+        defer ht.os.Win.bind_to("")
+        let w = ht.net.way()
+        assert w.cut() && w.own(false, 0u16).is_none() && w.own(true, 0u16).is_none()
+        assert ht.net.udp(w, false, 0u16) == -1i32 && ht.net.udp(w, true, 0u16) == -1i32
+        assert ht.net.connect(w, ht.util.Addr.v4(0x01010101u32, 80u16)) == -1i32
+        assert ht.net.lsd_open(false) == -1i32
+        assert ht.os.http(ht.os.HttpRequest { url: "http://1.1.1.1/" }).error == "The chosen network adapter is not connected"
+        let dir = test_dir("cut")
+        let e = Engine.open(Setup { dir: "$dir\\a", root: "$dir\\got", port: 0u16, online: true, options: Options { adapter: "no such adapter" } })
+        for fd in [e.listen4, e.listen6, e.dht.sock, e.dht.sock6, e.trackers.sock4, e.trackers.sock6, e.lsd4, e.lsd6, e.ports.sock] { assert fd == -1i32 }
+        assert !e.dht_on() && e.view(mono_ms()).cut == "no such adapter"
+        ht.net.close(e.api)
+    }
+}
+
+test "sockets open on the chosen adapter's own address" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, ht.os.Win, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let names = ht.os.adapters()
+        // A computer without a network has nothing to test.
+        if !names.is_empty() {
+            ht.os.Win.bind_to(names[0u64])
+            defer ht.os.Win.bind_to("")
+            let w = ht.net.way()
+            assert w.one && w.up && (w.has4 || w.has6)
+            if w.has4 {
+                let (l, port) = ht.net.listen(w.own(false, 0u16) ?? ht.util.Addr.v4(0u32, 0u16), false)
+                assert l >= 0i32
+                // From the adapter to itself: nothing leaves the computer.
+                let out = ht.net.connect(w, ht.util.Addr.v4(w.ip4, port))
+                assert out >= 0i32
+                let got = -1i32
+                for _ in 0u64..200u64 {
+                    got = ht.net.accept(l)
+                    if got >= 0i32 { break }
+                    std.tasks.sleep(std.time.millis(5i64)) ?? ()
+                }
+                assert (ht.net.peer_of(got) ?? ht.util.Addr.v4(0u32, 0u16)).lo == w.ip4.to_u64()
+                for fd in [l, out, got] { ht.net.close(fd) }
+            }
+        }
+    }
+}
+
+test "a TV may only read its own file, at its secret address" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, ht.os.Win, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let e = idle_engine(test_dir("cast"), "19:http://127.0.0.1:1/")
+        let id = e.torrents[0u64].hash.to_hex()
+        e.open_cast(id, 1u64, 0x7f000001u32, "k3y")
+        assert e.show.url.starts_with("http://127.0.0.1:") && e.show.url.ends_with("/cast/k3y/film.bin")
+        assert e.is_tv(.Some(ht.util.Addr.v4(0x7f000001u32, 5u16))) && !e.is_tv(.Some(ht.util.Addr.v4(0x7f000002u32, 5u16))) && !e.is_tv(.None)
+        for (method, path, want) in [("HEAD", "/cast/k3y/film.bin", "200 OK"), ("GET", "/cast/other/film.bin", "404 Not Found"), ("GET", "/torrents", "404 Not Found"), ("POST", "/cast/k3y/film.bin", "405 Method Not Allowed")] {
+            e.conns = [Conn {
+                alive: true, id: 9u64, fd: -1i32, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), want_write: false, cast: true, closing: false,
+                since: 0u64, torrent: 0u64, head: "", at: 0u64, end: 0u64, file_end: 0u64, waiting: 0u64,
+            }]
+            e.answer_cast(0u64, Request { method: method.clone(), path: path.clone(), query: "", host: "anything", origin: "", range: "", body: [] }, mono_ms())
+            let said = std.text.from_utf8_lossy(e.conns[0u64].outbox)
+            assert said.starts_with("HTTP/1.1 $want\r\n")
+            if method == "HEAD" { assert said.contains("Content-Length: 50000\r\n") && said.contains("contentFeatures.dlna.org: ") }
+        }
+        e.close_cast()
+        assert e.show.url.is_empty() && e.cast == -1i32
+        close_all(mut e)
+    }
+}
+
+test "a TV reads part of a finished file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.os.Libc, ht.os.Win, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let dir = test_dir("cast-read")
+        // The files are here already, so there is nothing to download.
+        let items: Vec<Item> = [Item { path: "a.txt", data: sample(1000u64, 1u64) }, Item { path: "film.mp4", data: sample(200000u64, 2u64) }]
+        write_items("$dir\\got", items)
+        let file = make_torrent(items, 32768u64, false)
+        let notes = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move notes)
+        with_engine(offline("$dir\\a", "$dir\\got"), { a =>
+            a.send(.AddTorrent { data: file.clone(), root: "$dir\\got", start: true })
+            note(notes, status_of(wait_for(a, .Seeding, 5000u64)))
+            a.send(.Cast { id: id_of(file), file: 1u64, tv: 0x7f000001u32, key: "k3y" })
+            let url = ""
+            for _ in 0u64..100u64 {
+                url = a.cast()
+                if !url.is_empty() { break }
+                std.tasks.sleep(std.time.millis(20i64)) ?? ()
+            }
+            let part = ht.os.http(ht.os.HttpRequest { url: url.clone(), headers: "Range: bytes=100000-100099\r\n", raw: true, reach: .Lan })
+            note(notes, "${part.status} ${ht.util.eq_bytes(part.body, items[1u64].data[100000u64..100100u64])}")
+            note(notes, "${ht.os.http(ht.os.HttpRequest { url: url.replace("k3y", "no") }).status}")
+            a.send(.CastOver)
+            std.tasks.sleep(std.time.millis(200i64)) ?? ()
+            note(notes, "${a.cast().is_empty()} ${ht.os.http(ht.os.HttpRequest { url, timeout_ms: 3000i32 }).status}")
+        })
+        assert noted(notes) == "SEEDING /206 true/404/true 0/"
+    }
+}

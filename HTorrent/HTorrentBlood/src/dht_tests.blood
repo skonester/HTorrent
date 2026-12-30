@@ -33,11 +33,11 @@ fn talk(mut a: Dht, mut b: Dht) -> Vec<Found> needs { std.sys.Net, std.sys.Fs, s
 }
 
 test "a peer is announced and found over IPv4 and over IPv6" {
-    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+    provide { std.sys.SystemFs, std.sys.Net.Live, std.sys.Random.Live, std.tasks.PoolTasks, ht.os.Win } {
         for v6 in [false, true] {
             let now = ht.engine.mono_ms()
-            let a = Dht.open("no-such-file", now)
-            let b = Dht.open("no-such-file", now)
+            let a = Dht.open("no-such-file", ht.net.Way {}, now)
+            let b = Dht.open("no-such-file", ht.net.Way {}, now)
             let port = ht.net.port_of(if v6 { b.sock6 } else { b.sock })
             let there = if v6 { ht.util.Addr { hi: 0u64, lo: 1u64, port, v6: true } } else { ht.util.Addr.v4(0x7f000001u32, port) }
             let hash = std.crypto.sha1(b"made up")

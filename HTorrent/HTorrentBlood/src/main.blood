@@ -56,7 +56,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock,
     }
 }
 
-const TITLE: str = "HTorrent v2.0.1"
+const TITLE: str = "HTorrent v2.0.2"
 
 fn spec(w: f32, h: f32, min_w: f32, min_h: f32) -> ui.app.WindowSpec {
     ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size { w, h }, min: .Some(ui.Size { w: min_w, h: min_h }) }, theme: .Light }
@@ -72,7 +72,7 @@ fn shell(g: ht.gui.Gui, mut sh: ui.app.Shell<ht.gui.Win, ht.gui.Msg>) {
         sh.on_change({ i => if i.focused { .Focused(.Search) } else { .Nothing } })
     }
     if g.settings_open {
-        sh.window_with(.Settings, "HTorrent Settings", spec(720.0, 520.0, 720.0, 520.0))
+        sh.window_with(.Settings, "HTorrent Settings", spec(720.0, 580.0, 720.0, 580.0))
         sh.on_close(.Cancel(.Settings))
     }
     if g.indexers_open {

@@ -7,7 +7,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 
-/** The desktop app's search tests (HTorrentCompose SearchTest), plus the sources added on Android. */
+/** Reads sample answers from each search source. The Windows app has the same samples in app_tests.blood. */
 class SearchTest {
     private val http = SearchHttp()
 

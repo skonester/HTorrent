@@ -16,17 +16,14 @@ Every [release](https://github.com/skonester/HTorrent/releases/latest) has these
 
 | File | What it is |
 | --- | --- |
-| `HTorrent-Blood-Setup-<version>.exe` | The new native Windows app's installer |
-| `HTorrent-Setup-<version>.exe` | The original Windows app's installer (Kotlin) |
+| `HTorrent-Setup-<version>.exe` | The Windows app's installer |
 | `HTorrent-Android-<version>-debug.apk` | The Android app |
 | `HTorrent-Extension-Chrome-<version>.zip` | The browser extension, for use with the Windows app |
 | `SHA256SUMS.txt` | Checksums for the files above |
 
-**Windows:** run one of the two installers. Both apps have the same windows and use the same torrents and settings, and installing one replaces the other.
-- **The native app** (from version 2.0.1) is written in [Blood](https://blood-lang.org). It needs no Java and starts faster.
-- **The original app** is written in Kotlin and comes with its own Java runtime. Use it if the native app won't run on your PC.
+**Windows:** run the installer. The app is written in [Blood](https://blood-lang.org), so it needs no Java. It replaces the older Kotlin app if you have that one, and keeps your torrents and settings.
 
-Either installer:
+The installer:
 - Adds Start menu and optional desktop shortcuts.
 - Can register HTorrent as an available handler for `.torrent` files and magnet links. Windows keeps your current defaults; to open those links in HTorrent, choose it in **Default apps**.
 
@@ -43,7 +40,7 @@ Torrents opened from Explorer or the browser go to the running HTorrent window. 
 4. Start HTorrent once after installing it. The Windows app registers itself with your browsers each time it starts.
 
 **Requirements:**
-- **Windows:** 64-bit Windows 10 or 11. The native app also needs a processor with AVX2, which most PCs made since about 2015 have. HTorrentPlayer uses the Microsoft Edge WebView2 Runtime, which comes with Windows 11 and most up-to-date Windows 10 PCs. If the player reports that it is missing, install it from [Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/).
+- **Windows:** 64-bit Windows 10 or 11, and a processor with AVX2, which most PCs made since about 2015 have. HTorrentPlayer uses the Microsoft Edge WebView2 Runtime, which comes with Windows 11 and most up-to-date Windows 10 PCs. If the player reports that it is missing, install it from [Microsoft](https://developer.microsoft.com/microsoft-edge/webview2/).
 - **Android:** Android 10 or later. Torrents need an ARM processor (64- or 32-bit), which almost every phone has.
 - **Extension:** Chrome 116 or later, or another Chromium browser (Edge, Brave, Vivaldi), and the Windows app.
 
@@ -68,13 +65,18 @@ Torrents opened from Explorer or the browser go to the running HTorrent window. 
 - **Removing:** removing a torrent keeps its downloaded files.
 - **The details pane** has four tabs:
   - **Overview:** progress, upload ratio and seeding time.
-  - **Files:** choose files and start streams.
+  - **Files:** choose files, start streams and play files on a TV.
   - **Trackers:** each tracker's status.
-  - **Peers.**
+  - **Peers:** who you are connected to, and the web servers a torrent names.
 
 ### Peers and sharing
 
 - **Finding peers:** trackers, DHT, peer exchange and local network discovery, over IPv4 and IPv6. UPnP forwards the incoming port on your router.
+- **Web seeds:** some torrents, such as Linux systems and Internet Archive items, name web servers that have the same files. HTorrent downloads from those as well as from peers. You can turn this off.
+- **One network adapter:** if you use a VPN, choose its adapter in **Settings... → Connection → Network adapter**. Torrents, searches and lists then go through it alone. If the VPN disconnects, they stop instead of using your normal connection, and continue when it is back. Windows still looks up site and tracker names its own way, so keep your VPN's DNS leak protection on.
+- **Encryption:** connections to peers can be encrypted. Choose **Off**, **Allow**, **Prefer** or **Require**. Encryption hides the traffic from some providers' filters, but not your address from peers.
+- **Queue:** limit how many torrents download or seed at once. The rest wait and start in the list's order.
+- **Upload slots:** limit how many peers a torrent uploads to at once. The slots go to the peers that send you the most, and one goes around so new peers get a chance.
 - **Extra trackers:** public torrents also ask a few well-known public trackers, plus an optional tracker list that is refreshed daily. Private torrents only use their own trackers.
 - **Seeding limits:** stop sharing a finished torrent at an upload ratio or after a number of minutes. If you start it again yourself, it keeps seeding until you pause it.
 - **IP blocklist:** give the address of a blocklist and peers in it are never connected. eMule, P2P, CIDR and plain-address lists work, as plain text, gzip or zip. The list is refreshed weekly.
@@ -84,9 +86,11 @@ Torrents opened from Explorer or the browser go to the running HTorrent window. 
 - **Search:** searches PirateBay, YTS, EZTV, Nyaa, 1337x and the Internet Archive at once, plus your own Jackett or Prowlarr indexers (Torznab). A result downloads with one click, and the same torrent from several sites shows once.
 - **Watch folder:** new `.torrent` files saved in a folder you choose are added automatically.
 - **Resume:** your torrents come back when you reopen HTorrent, without re-checking files that haven't changed.
-- **Settings** has two tabs:
-  - **General:** the download folder, speed limits, and whether new or restored torrents start automatically.
-  - **Torrents:** the incoming port, seeding limits, trackers, the blocklist and the watch folder.
+- **Settings** has four tabs:
+  - **General:** the download folder, speed limits, the watch folder, the player for streams, and whether new or restored torrents start automatically.
+  - **Connection:** the incoming port, UPnP, DHT, peer exchange, local network discovery, encryption, connection limits, web seeds and the network adapter.
+  - **Torrents:** the queue, upload slots and seeding limits.
+  - **Trackers and Blocklist:** public trackers, the tracker list and the IP blocklist.
 
 ### Streaming with HTorrentPlayer
 
@@ -109,9 +113,25 @@ Player controls:
 - **The settings button** changes the accent color, the control bar's look and when it hides.
 - **Shortcuts:** press `?` for the keyboard shortcuts.
 
-The player closes when HTorrent closes. If it can't start, the stream opens in your web browser instead.
+HTorrentPlayer closes when HTorrent closes. If it can't start, the stream opens in your web browser instead.
 
-#### Supported formats
+To stream in another player, such as VLC, choose its `.exe` in **Settings... → General → Player for streams**. It must be able to open web addresses.
+
+### Playing on a TV
+
+HTorrent can play a file on a Chromecast, a TV with Google Cast built in, or a DLNA TV on your home network.
+
+1. Open a torrent's **Files** tab and click **Cast** next to a video, song or picture. It doesn't have to be finished.
+2. Choose your TV. If it isn't in the menu, check that it is on and on the same network, then choose **Look again**.
+3. **Pause** and **Stop** are above the torrent list while it plays.
+
+Good to know:
+- The TV gets the file from your PC, so keep HTorrent open. Only the TV you chose can fetch it, and only that file.
+- If Windows Firewall asks about HTorrent, allow it on private networks. Otherwise the TV can't reach your PC.
+- HTorrent sends the file as it is. MP4, WebM and MP3 work best on a Chromecast; what a DLNA TV plays depends on the TV.
+- HTorrent has no seek bar or subtitles for the TV yet.
+
+### Supported formats in HTorrentPlayer
 
 HTorrentPlayer plays what Microsoft Edge WebView2 can play. What's inside a file matters more than its extension, so one MKV can play while another doesn't.
 
@@ -123,7 +143,7 @@ HTorrentPlayer plays what Microsoft Edge WebView2 can play. What's inside a file
 
 - **H.265** needs a graphics card that can decode it, and may need Microsoft's **HEVC Video Extensions** from the Microsoft Store.
 - **No sound?** The video can still play when only its audio isn't supported.
-- **FORMAT NOT SUPPORTED** means WebView2 can't play the file. HTorrent still downloads it normally, so you can open the finished file in another player.
+- **FORMAT NOT SUPPORTED** means WebView2 can't play the file. You can stream it in another player instead, or open the file there once it has finished.
 - **MP4 with H.264 video and AAC audio** is the safest choice for streaming.
 
 ### Where things are stored
@@ -150,6 +170,7 @@ Uninstalling HTorrent leaves these alone. Up to version 2.0.0 the settings were 
   - Info, Files, Peers and Trackers tabs, and a map of the pieces.
   - Per-file priorities while downloading.
   - Speed limits, extra trackers, recheck, and copying or sharing the magnet link.
+- **Playing and opening:** tap **Play** or **Open** on a finished download, or tap a file in a torrent's **Files** tab. It opens in your phone's default app for that kind of file, such as your video player.
 - **Seeding (optional):** with ratio and time limits.
 - **Search:** the same sites as the Windows app, including the Internet Archive and your Jackett or Prowlarr indexers.
 
@@ -186,7 +207,7 @@ Android limits what apps can do in the background. See [android/README.md](andro
 
 ## Building from source
 
-### Windows app (native)
+### Windows app
 
 This is in `HTorrent/HTorrentBlood`. You need [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), the [.NET 10 SDK](https://dotnet.microsoft.com/download) for HTorrentPlayer, and [NSIS 3](https://nsis.sourceforge.io/) with `makensis` on your `PATH`. The script looks for Blood in `%LOCALAPPDATA%\Programs\Blood`; if yours is elsewhere, set the `BLOOD` environment variable to the path of `blood.exe`. From the repository root:
 
@@ -194,19 +215,9 @@ This is in `HTorrent/HTorrentBlood`. You need [Blood 0.0.26](https://github.com/
 powershell -ExecutionPolicy Bypass -File HTorrent/HTorrentBlood/build.ps1
 ```
 
-This makes the app in `HTorrent/HTorrentBlood/build/dist/HTorrent` and the installer `HTorrent/HTorrentBlood/build/installer/HTorrent-Blood-Setup-<version>.exe`. The installer replaces the Kotlin version if you have it.
+This makes the app in `HTorrent/HTorrentBlood/build/dist/HTorrent` and the installer `HTorrent/HTorrentBlood/build/installer/HTorrent-Setup-<version>.exe`.
 
 To run the tests, run `blood test` in `HTorrent/HTorrentBlood`.
-
-### Windows app (Kotlin)
-
-This is in `HTorrent/HTorrentCompose`. You need [JDK 21](https://adoptium.net/), the [.NET 10 SDK](https://dotnet.microsoft.com/download) and [NSIS 3](https://nsis.sourceforge.io/), with `makensis` on your `PATH`. From `HTorrent/HTorrentCompose`:
-
-```powershell
-./gradlew.bat test              # run the tests
-./gradlew.bat packageApp        # build the app into build\dist\HTorrent (run HTorrent.exe there)
-./gradlew.bat packageInstaller  # build build\installer\HTorrent-Setup-<version>.exe
-```
 
 ### Android app
 
@@ -237,13 +248,10 @@ python3 scripts/build-extension.py   # build/extension-chrome and build/HTorrent
 
 | Path | Contents |
 | --- | --- |
-| `HTorrent/HTorrentBlood` | The native Windows app: windows (`gui.blood`), torrent engine (`engine.blood`, `peers.blood`, `dht.blood`), search, and the browser extension's native messaging host. It shares HTorrentPlayer and the installer script with the Kotlin version. |
-| `HTorrent/HTorrentCompose/src/main/kotlin` | The Kotlin Windows app: Compose Desktop UI (`Main.kt`, `SearchWindow.kt`, `SettingsDialog.kt`) and the bridge to the engine (`TorrentEngine.kt`, `StreamPlayer.kt`) |
-| `.../com/htorrent/engine` | The Kotlin app's torrent engine: peers, DHT, trackers, UPnP, the IP blocklist, storage, resume, and the local HTTP API that serves streams |
-| `.../com/htorrent/search` | The Kotlin app's torrent site search |
-| `HTorrent/HTorrentCompose/player` | HTorrentPlayer, an F# app using [InfiniFrame](https://github.com/InfiniLore/InfiniFrame) (WebView2) |
-| `HTorrent/HTorrentCompose/launcher` | The small native `HTorrent.exe` that starts the Kotlin app. It is also the browser extension's native messaging host. |
-| `HTorrent/HTorrentCompose/installer` | The NSIS installer script |
+| `HTorrent/HTorrentBlood/src` | The Windows app: windows (`gui.blood`), torrent engine (`engine.blood`, `peers.blood`, `dht.blood`, `web.blood`), encryption (`mse*.blood`), playing on a TV (`cast.blood`), search, and the browser extension's native messaging host |
+| `HTorrent/HTorrentBlood/win` | The small part of the Windows app written in C, for Windows features that Blood doesn't cover |
+| `HTorrent/HTorrentBlood/player` | HTorrentPlayer, an F# app using [InfiniFrame](https://github.com/InfiniLore/InfiniFrame) (WebView2) |
+| `HTorrent/HTorrentBlood/installer` | The NSIS installer script |
 | `android` | The Android app (see [android/README.md](android/README.md)) |
 | `native` | The libtorrent wrapper the Android app uses |
 | `extension` | The browser extension |
@@ -251,19 +259,17 @@ python3 scripts/build-extension.py   # build/extension-chrome and build/HTorrent
 
 ### Releases
 
-The *Build and release* workflow (`.github/workflows/release.yml`) builds all the parts on GitHub Actions, including both Windows apps, and runs the tests for the Kotlin app, the Android app and the extension. For the native app, it installs the Blood version pinned in the workflow.
+The *Build and release* workflow (`.github/workflows/release.yml`) builds all the parts on GitHub Actions, and runs the tests for the Android app and the extension. For the Windows app, it installs the Blood version pinned in the workflow.
 
-- **Pushes to `main`:** a build starts when a push changes `VERSION`, app sources, build scripts or workflows. Once every build succeeds, the workflow publishes both Windows installers, the APK, the extension ZIP and `SHA256SUMS.txt` to the `v<version>` release. If that release already exists, its files are replaced and its tag moves to the new commit.
+- **Pushes to `main`:** a build starts when a push changes `VERSION`, app sources, build scripts or workflows. Once every build succeeds, the workflow publishes the Windows installer, the APK, the extension ZIP and `SHA256SUMS.txt` to the `v<version>` release. If that release already exists, its files are replaced, files that are no longer built are removed, and its tag moves to the new commit.
 - **Version tags:** pushing a `v<version>` tag does the same. A tag that doesn't match `VERSION` fails before anything is built.
 - **Manual runs:** runs on `main` or a version tag publish a release. Runs on other branches only upload the build artifacts.
 
-To release a new version, change `VERSION`. Gradle (for both apps) and the extension build read it directly. Update these to match:
+To release a new version, change `VERSION`. The Android build and the extension build read it directly. Update these to match:
 
 - `extension/manifest.json`
-- the window title in `Main.kt`
-- the version fields in `launcher/HTorrent.Launcher.csproj`, `player/HTorrentPlayer.fsproj` and `player/app.manifest`
-- the Kotlin engine's peer ID (`engine/Session.kt`) and tracker User-Agent (`engine/Trackers.kt`)
-- in `HTorrent/HTorrentBlood`: `package.blood`, `VERSION` in `src/util.blood`, `TITLE` in `src/main.blood`, the peer ID in `src/engine.blood`, and the client names in `src/dht.blood` and `src/wire.blood`
+- in `HTorrent/HTorrentBlood`: `package.blood`, `VERSION` in `src/util.blood`, `TITLE` in `src/main.blood`, the peer ID in `src/engine.blood`, and, for a new major or minor version, the client names in `src/dht.blood` and `src/wire.blood`
+- the version fields in `player/HTorrentPlayer.fsproj` and `player/app.manifest`, also in `HTorrent/HTorrentBlood`
 
 ## License
 
@@ -293,17 +299,18 @@ HTorrent includes code and artwork adapted from these projects, used under their
 
 | Project | Authors | License | Used for | Notice |
 | --- | --- | --- | --- | --- |
-| [rqbit](https://github.com/ikatson/rqbit) | Igor Katson | Apache-2.0 | The Kotlin Windows app's torrent engine, and parts of the native one that follow it | `HTorrent/HTorrentCompose/RQBIT-NOTICE.md` |
-| [bloodtorrent](https://github.com/Illyism/bloodtorrent) | Ilias Ism | MIT | The native Windows app's torrent engine | `HTorrent/HTorrentBlood/BLOODTORRENT-NOTICE.md` |
-| [Blood](https://github.com/anomalyco/blood) | Anomaly | MIT | The native Windows app's language, standard library and window toolkit | `HTorrent/HTorrentBlood/licenses/Blood-LICENSE.txt` |
-| [TorrentSearch-Kotlin](https://github.com/DrewCarlson/TorrentSearch-Kotlin) | Andrew Carlson | MIT | Torrent site search | `HTorrent/HTorrentCompose/TORRENTSEARCH-NOTICE.md` |
+| [rqbit](https://github.com/ikatson/rqbit) | Igor Katson | Apache-2.0 | Parts of the Windows app's torrent engine: DHT, trackers, local discovery, resume data and streaming | `HTorrent/HTorrentBlood/RQBIT-NOTICE.md` |
+| [bloodtorrent](https://github.com/Illyism/bloodtorrent) | Ilias Ism | MIT | The Windows app's torrent engine | `HTorrent/HTorrentBlood/BLOODTORRENT-NOTICE.md` |
+| [btorrent](https://github.com/nexxeln/btorrent) | nexxel | MIT, with parts from libtorrent under BSD-3-Clause | The Windows app's encrypted connections, and rules for web seeds | `HTorrent/HTorrentBlood/BTORRENT-NOTICE.md` |
+| [Blood](https://github.com/anomalyco/blood) | Anomaly | MIT | The Windows app's language, standard library and window toolkit | `HTorrent/HTorrentBlood/licenses/Blood-LICENSE.txt` |
+| [TorrentSearch-Kotlin](https://github.com/DrewCarlson/TorrentSearch-Kotlin) | Andrew Carlson | MIT | Torrent site search | `HTorrent/HTorrentBlood/TORRENTSEARCH-NOTICE.md` |
 | [Nexonic Download Manager](https://github.com/Shahrukhalid/nexonic-download-manager) | Shahrukh Khalid | MIT | The Android app and the browser extension, rebranded | `extension/LICENSE-Nexonic.txt`, and `MIT-Nexonic.txt` in the Android app |
 | [Dlora](https://github.com/Amitk2108/dlora) | Amit Kumar and the Dlora contributors | GPL-3.0 | Android torrent features (feeds, watch folder, IP blocklist, Internet Archive and Torznab search, torrent details) and their Windows counterparts | `android/DLORA-NOTICE.md` |
-| [Halite](https://github.com/Eoinocal/Halite) | Eóin O'Callaghan and contributors | BSL-1.0 | The toolbar icons | `HTorrent/HTorrentCompose/HALITE-NOTICE.md` |
-| [InfiniFrame](https://github.com/InfiniLore/InfiniFrame) | InfiniLore | Apache-2.0 | HTorrentPlayer's window | `HTorrent/HTorrentCompose/licenses/InfiniFrame-LICENSE.txt` |
-| [Perdanga VSP](https://gitlab.com/perdanga/perdanga-vsp) | PerdangaSoftware | MIT | HTorrentPlayer's interface | `HTorrent/HTorrentCompose/licenses/Perdanga-VSP-LICENSE.txt` |
-| [jsoup](https://jsoup.org/) | Jonathan Hedley | MIT | Reading web pages and feeds in search and RSS | `HTorrent/HTorrentCompose/licenses/jsoup-LICENSE.txt` |
+| [Halite](https://github.com/Eoinocal/Halite) | Eóin O'Callaghan and contributors | BSL-1.0 | The toolbar icons | `HTorrent/HTorrentBlood/HALITE-NOTICE.md` |
+| [InfiniFrame](https://github.com/InfiniLore/InfiniFrame) | InfiniLore | Apache-2.0 | HTorrentPlayer's window | `HTorrent/HTorrentBlood/licenses/InfiniFrame-LICENSE.txt` |
+| [Perdanga VSP](https://gitlab.com/perdanga/perdanga-vsp) | PerdangaSoftware | MIT | HTorrentPlayer's interface | `HTorrent/HTorrentBlood/licenses/Perdanga-VSP-LICENSE.txt` |
+| [jsoup](https://jsoup.org/) | Jonathan Hedley | MIT | Reading web pages and feeds in the Android app's search and RSS | `jsoup-LICENSE.txt` in the Android app |
 | [libtorrent](https://github.com/arvidn/libtorrent) | Arvid Norberg and contributors | BSD-3-Clause | The Android app's torrent engine | `Torrent-engine-NOTICES.txt` in the Android app |
 | youtubedl-android, yt-dlp, FFmpeg, CPython | Their authors | GPL-3.0 and others | The Android app's video engine | [Third-party source code](#third-party-source-code) |
 
-The Windows app's license texts are in `HTorrent/HTorrentCompose/licenses` and `HTorrent/HTorrentBlood/licenses`, and are installed with the app.
+The Windows app's license texts are in `HTorrent/HTorrentBlood/licenses`, and are installed with the app.

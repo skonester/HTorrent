@@ -33,7 +33,18 @@ data class TorrentInfo(
     val uploadSpeed: Long = 0,
     val uploaded: Long = 0,
     val ratio: Double = 0.0,
+    /** Where each finished file was saved, by the file's index: a content address the phone's other apps can open. */
+    val saved: Map<Int, String> = emptyMap(),
 ) {
+    /** What the torrent is about, for one-tap opening: its largest video, or else its largest song or file. */
+    val mainFile: TorrentFileInfo? get() = selectedFiles.let { it.getOrNull(com.htorrent.mobile.core.Opening.main(it.map { f -> f.path to f.size })) }
+
+    /** What a file is called once it is saved: a torrent with several files puts its own name in front. */
+    fun savedName(file: TorrentFileInfo, alone: Boolean): String {
+        val base = file.path.substringAfterLast('/')
+        return if (alone) base else com.htorrent.mobile.core.FileNames.sanitize("$name - $base")
+    }
+
     val selectedSize: Long get() = files.filterIndexed { i, f -> !f.pad && priorities.getOrElse(i) { 4 } > 0 }.sumOf { it.size }
     val selectedFiles: List<TorrentFileInfo> get() = files.filterIndexed { i, f -> !f.pad && priorities.getOrElse(i) { 4 } > 0 }
 
@@ -58,6 +69,7 @@ data class TorrentInfo(
         put("priorities", JSONArray(priorities)); put("trackers", JSONArray(trackers))
         put("private", isPrivate); put("sequential", sequential); put("downloadLimitKB", downloadLimitKB); put("uploadLimitKB", uploadLimitKB)
         put("seeding", seeding); put("uploaded", uploaded); put("ratio", ratio)
+        if (saved.isNotEmpty()) put("saved", JSONObject().apply { saved.forEach { (i, uri) -> put(i.toString(), uri) } })
     }
 
     companion object {
@@ -73,6 +85,7 @@ data class TorrentInfo(
                 isPrivate = o.optBoolean("private"), sequential = o.optBoolean("sequential"),
                 downloadLimitKB = o.optLong("downloadLimitKB"), uploadLimitKB = o.optLong("uploadLimitKB"),
                 seeding = o.optBoolean("seeding"), uploaded = o.optLong("uploaded"), ratio = o.optDouble("ratio", 0.0),
+                saved = o.optJSONObject("saved")?.let { s -> s.keys().asSequence().mapNotNull { k -> k.toIntOrNull()?.let { it to s.getString(k) } }.toMap() } ?: emptyMap(),
             )
         }
 

@@ -2,14 +2,15 @@
 
 A rebranded copy of the Android app from [Nexonic Download Manager](https://github.com/Shahrukhalid/nexonic-download-manager) by Shahrukh Khalid, used under the MIT License ([MIT-Nexonic.txt](app/src/main/assets/licenses/MIT-Nexonic.txt)).
 
-Native Android app (Kotlin, Jetpack Compose), Android 10 or later. Same download rules as the Mac and Windows apps.
+Native Android app (Kotlin, Jetpack Compose), Android 10 or later. Its download rules come from Nexonic.
 
 ## What it does
 
 - **Torrents:** magnet links and .torrent files (from the browser, shared from other apps, or opened from Files). See a torrent's files before anything downloads, filter long file lists, and download in order to watch a video from the start. Every piece is checked before the files go to *Download/HTorrent*. All torrents run in one engine session, so magnet links find their files faster after the first one.
 - **Torrent details:** progress, speeds, seeds and peers, a map of the pieces, and Info, Files, Peers and Trackers tabs. Skip a file or put it first while it downloads. Copy the magnet link or hash, save the .torrent file, set this torrent's speed limits, add trackers, check the files again, or ask for more peers now.
+- **Opening finished downloads:** **Play** or **Open** on a finished download, on its notification and in a torrent's Files tab opens the file in the phone's default app for it, such as your video player. For a torrent with several files, the button opens the largest video, or else the largest song or the largest file.
 - **Seeding (optional):** keep sharing finished torrents until an upload ratio or a time limit (Settings → Torrents), with an upload limit for all torrents.
-- **Torrent search:** searches PirateBay, YTS, EZTV, Nyaa, 1337x (the desktop app's sources), the Internet Archive and your own Jackett or Prowlarr indexers (Torznab) at once. The same torrent from several sources shows once.
+- **Torrent search:** searches PirateBay, YTS, EZTV, Nyaa, 1337x (the same sources as the Windows app), the Internet Archive and your own Jackett or Prowlarr indexers (Torznab) at once. The same torrent from several sources shows once.
 - **Torrent settings:** DHT, router port forwarding (UPnP, NAT-PMP), encryption, connections per torrent, extra public trackers for public torrents and an optional tracker list.
 - **IP blocklist:** give the address of a blocklist (eMule, P2P, CIDR or plain addresses; plain text, gzip or zip) and peers in it are never connected. It is refreshed weekly.
 - **RSS feeds:** follow RSS or Atom feeds (from the search screen or Settings → Torrents). Each feed can download new items automatically when they match its include words or a `/pattern/` and none of its exclude words. Checks every 15 minutes to 12 hours, optionally on Wi-Fi only. At most 10 items are added per feed check.
@@ -38,6 +39,8 @@ Native Android app (Kotlin, Jetpack Compose), Android 10 or later. Same download
 - Android limits background work. Downloads run as a data-sync foreground service. Android 15 may stop it after several hours; downloads then wait and continue when you open the app. Exact scheduled starts need *Alarms & reminders* permission; without it, Android may delay the start or show a notification to tap.
 
 Parts of the torrent code are adapted from [Dlora](https://github.com/Amitk2108/dlora) (GPL-3.0); see [DLORA-NOTICE.md](DLORA-NOTICE.md).
+
+The torrent engine is libtorrent. A move to btorrent, a library written in Blood, is planned; [BTORRENT-PLAN.md](BTORRENT-PLAN.md) says what it takes.
 
 ## License
 

@@ -1,0 +1,399 @@
+// Copyright (C) 2026 Skonester. Licensed under GPL-3.0.
+// How a server's addresses are formed, and what it loses when a file is missing or its data is wrong, are adapted from
+// btorrent's http/webseed.blood and http/webseeds.blood (https://github.com/nexxeln/btorrent). Copyright (c) 2026 nexxel.
+// MIT License; see BTORRENT-NOTICE.md and licenses/btorrent-LICENSE.txt. Modified for HTorrent by Skonester on 2026-12-30.
+/// Web seeds (BEP 19): ordinary web servers that have a torrent's files. They send runs of whole pieces through Windows'
+/// HTTPS, beside the peers.
+namespace ht.engine
+
+/// Fetches at the same time: from one server, for one torrent, and in all.
+const WEB_EACH: u64 = 2u64
+const WEB_TORRENT: u64 = 4u64
+const WEB_ALL: u64 = 10u64
+const WEB_LEAST: u64 = 1048576u64
+const WEB_MOST: u64 = 8388608u64
+/// A run of bytes that belongs to no peer's place in `peers`.
+const NOBODY: u64 = 0xffffffffffffffffu64
+
+struct WebSeed {
+    /// Its number among the peers' ids, for the pieces it sent.
+    id: u64
+    url: str
+    /// Files it doesn't have, or had another version of, and single pieces that were wrong.
+    missing: Vec<u64>
+    wrong: Vec<u32>
+    /// It is no use for this torrent.
+    off: bool
+    fails: u64
+    next: u64
+    bps: u64
+    state: str
+}
+
+/// A run of whole pieces on its way from a web server, one file's part after the other.
+struct Fetch {
+    /// Its number, which owns the pieces.
+    id: u64
+    torrent: u64
+    web: u64
+    first: u32
+    count: u64
+    parts: Vec<ht.metainfo.Part>
+    part: u64
+    handle: u64
+    /// Bytes of the request under way that were counted.
+    seen: u64
+    began: u64
+    buf: std.bytes.Bytes
+    /// The next block to hand on.
+    piece: u32
+    begin: u32
+    urgent: bool
+}
+
+/// Where a web server keeps a file. A torrent of one file is at the address itself, unless that is a folder.
+pub fn web_url(base: str, path: str) -> str {
+    let single = !path.contains("/")
+    if single && !base.ends_with("/") { return tidy(base) }
+    let out = tidy(base)
+    if !out.ends_with("/") { out.push("/") }
+    let first = true
+    for part in path.split("/") {
+        if !first { out.push("/") }
+        first = false
+        out.push(ht.util.percent_encode_raw(part))
+    }
+    out
+}
+
+/// Escapes what may not stand in an address as it is; the rest was escaped by whoever made the torrent.
+priv fn tidy(url: str) -> str {
+    let raw: [u8] = url
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    for k in 0u64..raw.len() {
+        if raw[k] > 32u8 && raw[k] < 127u8 { out.push_byte(raw[k]) } else { out.push_str(ht.util.percent_encode_raw(raw[k..(k + 1u64)])) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+fn Engine.web_seeds(mut e: Engine, urls: [str]) -> Vec<WebSeed> {
+    let out: Vec<WebSeed> = []
+    for k in 0u64..urls.len() {
+        out.push(WebSeed { id: e.id(), url: urls[k].clone(), missing: [], wrong: [], off: false, fails: 0u64, next: 0u64, bps: 0u64, state: "" })
+    }
+    out
+}
+
+/// Ten times a second for a running torrent: gives idle web servers something to send.
+fn Engine.feed_web(mut e: Engine, i: u64, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    if !e.opts.web || e.torrents[i].web.is_empty() || !e.torrents[i].ready || e.torrents[i].meta.is_none() { return }
+    if e.torrents[i].finished() && e.torrents[i].urgent.is_empty() { return }
+    // With a speed limit, the last fetch has to be paid for first.
+    if e.opts.down > 0u64 && (e.web_debt > 0u64 || e.down_tokens < BLOCK) { return }
+    let n = e.torrents[i].web.len()
+    e.turns += 1u64
+    let from = e.turns % n
+    for k in 0u64..n {
+        let w = (from + k) % n
+        if e.torrents[i].web[w].off || now < e.torrents[i].web[w].next { continue }
+        // Without the network (in tests) only a server on this computer is asked.
+        if !e.online && !e.torrents[i].web[w].url.starts_with("http://127.0.0.1:") { continue }
+        let (each, torrent) = e.fetching(i, w)
+        if torrent >= WEB_TORRENT || e.fetches.len() >= WEB_ALL { return }
+        // One at first, to see how it does.
+        if each >= (if e.torrents[i].web[w].bps == 0u64 { 1u64 } else { WEB_EACH }) { continue }
+        let _ = e.start_fetch(i, w, now)
+        if e.opts.down > 0u64 { return }
+    }
+}
+
+/// How many fetches a server, and a torrent, have under way.
+priv fn Engine.fetching(e: Engine, i: u64, w: u64) -> (u64, u64) {
+    let (each, torrent) = (0u64, 0u64)
+    for k in 0u64..e.fetches.len() {
+        if e.fetches[k].torrent != e.torrents[i].uid { continue }
+        torrent += 1u64
+        if e.fetches[k].web == e.torrents[i].web[w].id { each += 1u64 }
+    }
+    (each, torrent)
+}
+
+/// Nobody has the piece or was asked for any of it.
+fn Engine.web_free(e: Engine, i: u64, p: u64) -> bool {
+    if e.torrents[i].have[p] { return false }
+    let slot = e.torrents[i].in_flight_slot[p]
+    if slot < 0i32 { return true }
+    let a = slot.to_u64()
+    if e.torrents[i].in_flight[a].verifying || e.torrents[i].in_flight[a].owner_peer != 0u64 { return false }
+    for b in 0u64..e.torrents[i].in_flight[a].block_state.len() { if e.torrents[i].in_flight[a].block_state[b] == 1u8 { return false } }
+    true
+}
+
+/// The server has every file the piece is in.
+fn Engine.web_has(e: Engine, i: u64, w: u64, p: u64) -> bool {
+    if e.torrents[i].web[w].wrong.contains(p.to_u32()) { return false }
+    if e.torrents[i].web[w].missing.is_empty() { return true }
+    if e.torrents[i].meta is .Some(m) {
+        for part in m.parts(p * m.piece_length.to_u64(), m.piece_size(p.to_u32()).to_u64()) {
+            if !m.files[part.file].padding && e.torrents[i].web[w].missing.contains(part.file) { return false }
+        }
+    }
+    true
+}
+
+/// The first piece for a server: what a player waits for, then what was begun and left, then a new one in order.
+priv fn Engine.web_pick(e: Engine, i: u64, w: u64) -> Option<(u64, bool)> {
+    for k in 0u64..e.torrents[i].urgent.len() {
+        let p = e.torrents[i].urgent[k].to_u64()
+        if e.web_free(i, p) && e.web_has(i, w, p) { return .Some((p, true)) }
+    }
+    for a in 0u64..e.torrents[i].in_flight.len() {
+        if !e.torrents[i].in_flight[a].active { continue }
+        let p = e.torrents[i].in_flight[a].piece.to_u64()
+        if e.torrents[i].needed[p] && e.web_free(i, p) && e.web_has(i, w, p) { return .Some((p, false)) }
+    }
+    for p in e.torrents[i].next_bulk_piece..e.torrents[i].have.len() { if e.unclaimed(i, p) && e.web_has(i, w, p) { return .Some((p, false)) } }
+    .None
+}
+
+fn Engine.start_fetch(mut e: Engine, i: u64, w: u64, now: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let (first, urgent) = e.web_pick(i, w) ?? return false
+    let bps = e.torrents[i].web[w].bps
+    // About two seconds' worth; less for a player, so a jump in the film is answered quickly.
+    let want = std.num.min(std.num.max(bps * 2u64, WEB_LEAST), WEB_MOST)
+    if urgent { want = std.num.min(std.num.max(bps / 2u64, 262144u64), WEB_LEAST) }
+    if e.opts.down > 0u64 { want = std.num.min(want, e.opts.down) }
+    let id = e.id()
+    let (len, count) = (0u64, 0u64)
+    for p in first..e.torrents[i].have.len() {
+        let size = match e.torrents[i].meta {
+            .Some(m) => m.piece_size(p.to_u32()).to_u64()
+            .None => return false
+        }
+        let wanted = e.torrents[i].needed[p] || e.torrents[i].urgent.contains(p.to_u32())
+        if (count > 0u64 && len + size > want) || !wanted || !e.web_free(i, p) || !e.web_has(i, w, p) { break }
+        let a = e.ensure_in_flight(i, p.to_u32(), id, urgent) ?? break
+        e.torrents[i].in_flight[a].owner_peer = id
+        for b in 0u64..e.torrents[i].in_flight[a].block_state.len() {
+            if e.torrents[i].in_flight[a].block_state[b] != 0u8 { continue }
+            e.torrents[i].in_flight[a].block_state[b] = 1u8
+            e.torrents[i].in_flight[a].block_req_ms[b] = now
+            e.torrents[i].in_flight[a].block_hedges[b] = 0u8
+        }
+        e.torrents[i].in_flight[a].next_block = e.torrents[i].in_flight[a].num_blocks
+        len += size
+        count += 1u64
+    }
+    if count == 0u64 { return false }
+    let parts: Vec<ht.metainfo.Part> = match e.torrents[i].meta {
+        .Some(m) => m.parts(first * m.piece_length.to_u64(), len)
+        .None => return false
+    }
+    if e.opts.down > 0u64 { e.web_debt += len }
+    e.fetches.push(Fetch {
+        id, torrent: e.torrents[i].uid, web: e.torrents[i].web[w].id, first: first.to_u32(), count, parts, part: 0u64, handle: 0u64, seen: 0u64,
+        began: now, buf: std.bytes.Bytes.new(), piece: first.to_u32(), begin: 0u32, urgent,
+    })
+    let k = e.fetches.len() - 1u64
+    if !e.ask_web(i, w, k) { let _ = e.end_fetch(k) }
+    true
+}
+
+/// Asks for the fetch's next part, past padding; false when there is none left.
+priv fn Engine.ask_web(mut e: Engine, i: u64, w: u64, k: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    while e.fetches[k].part < e.fetches[k].parts.len() {
+        let part = e.fetches[k].parts[e.fetches[k].part]
+        let (path, padding) = match e.torrents[i].meta {
+            .Some(m) => (m.files[part.file].path.clone(), m.files[part.file].padding)
+            .None => return false
+        }
+        if padding {
+            let len = e.fetches[k].buf.len()
+            e.fetches[k].buf.resize(len + part.len, 0u8)
+            e.fetches[k].part += 1u64
+            continue
+        }
+        e.fetches[k].seen = 0u64
+        e.fetches[k].handle = ht.os.http_begin(ht.os.HttpRequest {
+            url: web_url(e.torrents[i].web[w].url, path), headers: "Range: bytes=${part.file_offset}-${part.file_offset + part.len - 1u64}\r\n",
+            timeout_ms: 20000i32, max: part.len, raw: true,
+            // In tests the server is on this computer.
+            reach: if e.online { .Public } else { .Any },
+        })
+        return true
+    }
+    e.hand_on(i, k)
+    false
+}
+
+/// Moves every fetch on.
+fn Engine.turn_web(mut e: Engine, now: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let k = 0u64
+    while k < e.fetches.len() {
+        if e.turn_fetch(k, now) { k += 1u64 } else { let _ = e.end_fetch(k) }
+    }
+}
+
+/// False when the fetch is over.
+priv fn Engine.turn_fetch(mut e: Engine, k: u64, now: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let i = e.by_uid(e.fetches[k].torrent) ?? return false
+    let w = e.web_at(i, e.fetches[k].web) ?? return false
+    if e.fetches[k].handle == 0u64 {
+        e.web_failed(i, w, "The request could not start", now)
+        return false
+    }
+    let part = e.fetches[k].parts[e.fetches[k].part]
+    // What arrived so far shows in the speed at once.
+    let here = std.num.min(ht.os.Win.http_len(e.fetches[k].handle), part.len)
+    let reply = ht.os.http_poll(e.fetches[k].handle)
+    if reply is .Some(r) { if r.ok() { here = std.num.min(r.body.len(), part.len) } }
+    if here > e.fetches[k].seen {
+        e.torrents[i].down += here - e.fetches[k].seen
+        e.fetches[k].seen = here
+        e.dirty = true
+    }
+    let .Some(r) = reply else { return true }
+    e.fetches[k].handle = 0u64
+    let size = match e.torrents[i].meta {
+        .Some(m) => m.files[part.file].size
+        .None => return false
+    }
+    let whole = part.file_offset == 0u64 && part.len == size
+    if r.status == 404u64 || r.status == 410u64 || r.status == 416u64 {
+        e.web_lost(i, w, part.file)
+        return false
+    }
+    if r.error == "The reply is too large" || (r.status == 200u64 && !whole) {
+        e.torrents[i].web[w].off = true
+        e.torrents[i].web[w].state = "can't send parts of files"
+        return false
+    }
+    if !r.ok() || r.body.len() != part.len {
+        e.web_failed(i, w, if r.ok() { "The answer has the wrong size" } else { r.problem() }, now)
+        return false
+    }
+    e.fetches[k].buf.push_bytes(r.body)
+    e.fetches[k].part += 1u64
+    e.torrents[i].web[w].fails = 0u64
+    e.torrents[i].web[w].state = ""
+    if e.ask_web(i, w, k) {
+        e.hand_on(i, k)
+        return true
+    }
+    let sample = e.fetches[k].buf.len() * 1000u64 / std.num.max(ht.util.sat_sub(now, e.fetches[k].began), 1u64)
+    let bps = e.torrents[i].web[w].bps
+    e.torrents[i].web[w].bps = std.num.max(if bps == 0u64 { sample } else { bps / 2u64 + sample / 2u64 }, 1u64)
+    false
+}
+
+/// Puts the blocks that are here into their pieces.
+fn Engine.hand_on(mut e: Engine, i: u64, k: u64) {
+    let (base, size) = match e.torrents[i].meta {
+        .Some(m) => (e.fetches[k].first.to_u64() * m.piece_length.to_u64(), m.piece_length.to_u64())
+        .None => return
+    }
+    let buf = std.mem.replace(mut e.fetches[k].buf, std.bytes.Bytes.new())
+    let owner = e.fetches[k].id
+    let from = e.fetches[k].web
+    while e.fetches[k].piece.to_u64() < e.fetches[k].first.to_u64() + e.fetches[k].count {
+        let p = e.fetches[k].piece
+        let begin = e.fetches[k].begin
+        let whole = match e.torrents[i].meta {
+            .Some(m) => m.piece_size(p)
+            .None => break
+        }
+        let len = std.num.min(whole - begin, BLOCK_LEN)
+        let at = p.to_u64() * size + begin.to_u64() - base
+        if at + len.to_u64() > buf.len() { break }
+        e.store_block(i, NOBODY, owner, from, p, begin, buf.view_range(at, at + len.to_u64()))
+        if begin + len >= whole {
+            e.fetches[k].piece = p + 1u32
+            e.fetches[k].begin = 0u32
+        } else { e.fetches[k].begin = begin + len }
+    }
+    e.fetches[k].buf = move buf
+}
+
+/// Takes a fetch off the list. What it didn't bring is free for others.
+fn Engine.end_fetch(mut e: Engine, k: u64) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    if e.fetches[k].handle != 0u64 { ht.os.Win.http_free(e.fetches[k].handle) }
+    let id = e.fetches[k].id
+    let first = e.fetches[k].first.to_u64()
+    let count = e.fetches[k].count
+    let i = e.by_uid(e.fetches[k].torrent)
+    ht.util.drop_at(mut e.fetches, k)
+    let .Some(t) = i else { return false }
+    e.torrents[t].refill = true
+    for p in first..(first + count) {
+        if p >= e.torrents[t].in_flight_slot.len() { break }
+        let slot = e.torrents[t].in_flight_slot[p]
+        if slot < 0i32 { continue }
+        let a = slot.to_u64()
+        if e.torrents[t].in_flight[a].owner_peer != id || e.torrents[t].in_flight[a].verifying { continue }
+        for b in 0u32..e.torrents[t].in_flight[a].num_blocks { e.release_block(t, NOBODY, Req { piece: p.to_u32(), begin: b * BLOCK_LEN, len: BLOCK_LEN }) }
+        e.disown(t, a)
+    }
+    true
+}
+
+/// Ends the fetches of one torrent; with `bulk`, only those no player waits for.
+fn Engine.drop_fetches(mut e: Engine, uid: u64, bulk: bool) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, ht.os.Win } {
+    let k = 0u64
+    while k < e.fetches.len() {
+        if e.fetches[k].torrent == uid && !(bulk && e.fetch_urgent(k)) { let _ = e.end_fetch(k) } else { k += 1u64 }
+    }
+}
+
+priv fn Engine.fetch_urgent(e: Engine, k: u64) -> bool {
+    let i = e.by_uid(e.fetches[k].torrent) ?? return false
+    let first = e.fetches[k].first
+    for u in 0u64..e.torrents[i].urgent.len() {
+        let p = e.torrents[i].urgent[u]
+        if p >= first && p.to_u64() < first.to_u64() + e.fetches[k].count { return true }
+    }
+    false
+}
+
+/// A server with the number `id`.
+fn Engine.web_at(e: Engine, i: u64, id: u64) -> Option<u64> {
+    for w in 0u64..e.torrents[i].web.len() { if e.torrents[i].web[w].id == id { return .Some(w) } }
+    .None
+}
+
+/// Tries again after half a minute, then after twice as long each time, up to half an hour.
+priv fn Engine.web_failed(mut e: Engine, i: u64, w: u64, why: str, now: u64) {
+    let wait = std.num.min(30000u64 << std.num.min(e.torrents[i].web[w].fails, 6u64), 1800000u64)
+    e.torrents[i].web[w].fails += 1u64
+    e.torrents[i].web[w].next = now + wait
+    e.torrents[i].web[w].state = "not working: $why"
+}
+
+priv fn Engine.web_lost(mut e: Engine, i: u64, w: u64, file: u64) {
+    if !e.torrents[i].web[w].missing.contains(file) { e.torrents[i].web[w].missing.push(file) }
+    let files = 0u64
+    if e.torrents[i].meta is .Some(m) { for f in 0u64..m.files.len() { if !m.files[f].padding && m.files[f].size > 0u64 { files += 1u64 } } }
+    if e.torrents[i].web[w].missing.len() < files { return }
+    e.torrents[i].web[w].off = true
+    e.torrents[i].web[w].state = "doesn't have the files"
+}
+
+/// A piece that came from this server alone was wrong. It loses the file, which may be another version, or only the piece
+/// when that lies in several files.
+fn Engine.web_lied(mut e: Engine, i: u64, w: u64, piece: u32) {
+    let files: Vec<u64> = []
+    if e.torrents[i].meta is .Some(m) {
+        for part in m.parts(piece.to_u64() * m.piece_length.to_u64(), m.piece_size(piece).to_u64()) { if !m.files[part.file].padding { files.push(part.file) } }
+    }
+    e.torrents[i].web[w].wrong.push(piece)
+    if files.len() == 1u64 { e.web_lost(i, w, files[0u64]) }
+    e.torrents[i].web[w].state = "sent wrong data"
+    if e.torrents[i].web[w].wrong.len() >= 16u64 { e.torrents[i].web[w].off = true }
+}
+
+/// A web server as the Peers tab shows it.
+fn Engine.web_row(e: Engine, i: u64, w: u64) -> str {
+    let (each, _all) = e.fetching(i, w)
+    let state = if !e.opts.web { "switched off in Settings" } else if !e.torrents[i].web[w].state.is_empty() { e.torrents[i].web[w].state.clone() }
+        else if each > 0u64 { "sending" } else { "ready" }
+    "${e.torrents[i].web[w].url}  (web server, $state)"
+}

@@ -9,6 +9,10 @@
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <iphlpapi.h>
+#include <shlwapi.h>
+#define SECURITY_WIN32
+#include <security.h>
+#include <schannel.h>
 #include <dxgi1_6.h>
 #include <io.h>
 #include <stdint.h>
@@ -20,6 +24,9 @@
 
 #ifndef WINHTTP_OPTION_DECOMPRESSION
 #define WINHTTP_OPTION_DECOMPRESSION 118
+#endif
+#ifndef WINHTTP_OPTION_NETWORK_INTERFACE_AFFINITY
+#define WINHTTP_OPTION_NETWORK_INTERFACE_AFFINITY 105
 #endif
 #ifndef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
 #define WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3 0x00002000
@@ -44,18 +51,185 @@ static size_t narrow(const wchar_t *w, uint8_t *out, size_t cap) {
     return (size_t)need - 1;
 }
 
+/* ---- The one network adapter everything goes through, when the user chose one. ----
+ * It is found by the name Windows shows for it. While it is missing, nothing is sent at all: that is the point of it. */
+
+typedef struct { int on, up; DWORD index4, index6; uint8_t v4[4], v6[16]; int has4, has6; wchar_t name[260]; } binding;
+static binding bound;
+static SRWLOCK bound_lock = SRWLOCK_INIT;
+
+static binding bound_now(void) {
+    AcquireSRWLockShared(&bound_lock);
+    binding b = bound;
+    ReleaseSRWLockShared(&bound_lock);
+    return b;
+}
+
+static IP_ADAPTER_ADDRESSES *list_cards(ULONG family) {
+    ULONG size = 32768, err = ERROR_BUFFER_OVERFLOW;
+    IP_ADAPTER_ADDRESSES *cards = NULL;
+    for (int i = 0; i < 3 && err == ERROR_BUFFER_OVERFLOW; i++) {
+        free(cards);
+        cards = malloc(size);
+        if (!cards) return NULL;
+        err = GetAdaptersAddresses(family, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, NULL, cards, &size);
+    }
+    if (err) { free(cards); return NULL; }
+    return cards;
+}
+
+/* The card's own addresses, without those that only work on its own cable. */
+static void read_card(const IP_ADAPTER_ADDRESSES *c, binding *b) {
+    for (const IP_ADAPTER_UNICAST_ADDRESS *a = c->FirstUnicastAddress; a; a = a->Next) {
+        if (a->DadState != IpDadStatePreferred) continue;
+        if (a->Address.lpSockaddr->sa_family == AF_INET && !b->has4) {
+            const uint8_t *ip = (const uint8_t *)&((struct sockaddr_in *)a->Address.lpSockaddr)->sin_addr;
+            if (ip[0] == 169 && ip[1] == 254) continue;
+            memcpy(b->v4, ip, 4); b->has4 = 1; b->index4 = c->IfIndex;
+        } else if (a->Address.lpSockaddr->sa_family == AF_INET6 && !b->has6) {
+            const uint8_t *ip = (const uint8_t *)&((struct sockaddr_in6 *)a->Address.lpSockaddr)->sin6_addr;
+            if (ip[0] == 0xfe && (ip[1] & 0xc0) == 0x80) continue;
+            memcpy(b->v6, ip, 16); b->has6 = 1; b->index6 = c->Ipv6IfIndex;
+        }
+    }
+    b->up = c->OperStatus == IfOperStatusUp && (b->has4 || b->has6);
+}
+
+/* Looks the chosen adapter up again. Returns 0 when none was chosen, 1 when it is connected and 2 when it isn't.
+ * out: has IPv4, has IPv6, the 4 and the 16 bytes of its addresses. */
+int32_t ht_bound(uint8_t *out, size_t n) {
+    binding b = bound_now();
+    if (n < 22) return 0;
+    memset(out, 0, 22);
+    if (!b.on) return 0;
+    binding fresh = { .on = 1 };
+    wcscpy_s(fresh.name, 260, b.name);
+    IP_ADAPTER_ADDRESSES *cards = list_cards(AF_UNSPEC);
+    for (IP_ADAPTER_ADDRESSES *c = cards; c; c = c->Next) {
+        if (_wcsicmp(c->FriendlyName, b.name)) continue;
+        read_card(c, &fresh);
+        break;
+    }
+    free(cards);
+    AcquireSRWLockExclusive(&bound_lock);
+    /* Another choice may have been made meanwhile. */
+    int same = bound.on && !wcscmp(bound.name, fresh.name);
+    if (same) bound = fresh;
+    ReleaseSRWLockExclusive(&bound_lock);
+    if (!same || !fresh.up) return 2;
+    out[0] = (uint8_t)fresh.has4; out[1] = (uint8_t)fresh.has6;
+    memcpy(out + 2, fresh.v4, 4); memcpy(out + 6, fresh.v6, 16);
+    return 1;
+}
+
+/* Chooses the adapter; an empty name frees the choice. */
+void ht_bind_to(const uint8_t *name, size_t n) {
+    binding b = {0};
+    wchar_t *w = widen(name, n);
+    /* A name that can't be kept is still a choice: it just never connects. */
+    b.on = n > 0;
+    if (w && wcslen(w) < 260) wcscpy_s(b.name, 260, w);
+    free(w);
+    AcquireSRWLockExclusive(&bound_lock);
+    if (bound.on != b.on || wcscmp(bound.name, b.name)) bound = b;
+    ReleaseSRWLockExclusive(&bound_lock);
+    uint8_t out[22];
+    ht_bound(out, sizeof out);
+}
+
+/* The connected adapters with an address, one line each: the name. */
+uint64_t ht_adapters(uint8_t *out, size_t n) {
+    size_t at = 0;
+    IP_ADAPTER_ADDRESSES *cards = list_cards(AF_UNSPEC);
+    for (IP_ADAPTER_ADDRESSES *c = cards; c; c = c->Next) {
+        binding b = {0};
+        if (c->IfType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+        read_card(c, &b);
+        if (!b.up || at + 1 >= n) continue;
+        size_t got = narrow(c->FriendlyName, out + at, n - at - 1);
+        if (got) { at += got; out[at++] = '\n'; }
+    }
+    free(cards);
+    return at;
+}
+
+/* Has a socket send by the chosen adapter alone; `v6` says of which kind it is. */
+static int leave_by(SOCKET s, int v6, const binding *b) {
+    if (!b->on) return 1;
+    if (!b->up || (v6 ? !b->has6 : !b->has4)) return 0;
+    DWORD index = v6 ? b->index6 : htonl(b->index4), group = htonl(b->index4);
+    if (setsockopt(s, v6 ? IPPROTO_IPV6 : IPPROTO_IP, v6 ? IPV6_UNICAST_IF : IP_UNICAST_IF, (const char *)&index, sizeof index)) return 0;
+    if (!v6) setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, (const char *)&group, sizeof group); /* 0.0.0.x is a card's number */
+    return 1;
+}
+int32_t ht_leave_by(uint64_t s, int32_t v6) {
+    binding b = bound_now();
+    return leave_by((SOCKET)s, v6, &b);
+}
+
+/* Starts connecting a fresh, non-blocking socket by the chosen adapter. `to` has 16 address bytes and the port. */
+int32_t ht_connect_by(uint64_t s, int32_t v6, const uint8_t *to, size_t n) {
+    binding b = bound_now();
+    if (n < 18 || !leave_by((SOCKET)s, v6, &b)) return 0;
+    struct sockaddr_in6 own6 = { .sin6_family = AF_INET6 }, to6 = { .sin6_family = AF_INET6 };
+    struct sockaddr_in own4 = { .sin_family = AF_INET }, to4 = { .sin_family = AF_INET };
+    memcpy(&own6.sin6_addr, b.v6, 16); memcpy(&own4.sin_addr, b.v4, 4);
+    memcpy(&to6.sin6_addr, to, 16); memcpy(&to4.sin_addr, to + 12, 4);
+    memcpy(&to6.sin6_port, to + 16, 2); memcpy(&to4.sin_port, to + 16, 2);
+    int size = v6 ? sizeof own6 : sizeof own4;
+    if (bind((SOCKET)s, v6 ? (struct sockaddr *)&own6 : (struct sockaddr *)&own4, size)) return 0;
+    return !connect((SOCKET)s, v6 ? (struct sockaddr *)&to6 : (struct sockaddr *)&to4, size) || WSAGetLastError() == WSAEWOULDBLOCK;
+}
+
+/* Home and office networks, this computer, and other addresses that aren't the internet. */
+static int is_private(const struct sockaddr *a) {
+    const uint8_t *p;
+    if (a->sa_family == AF_INET6) {
+        p = (const uint8_t *)&((const struct sockaddr_in6 *)a)->sin6_addr;
+        if (!IN6_IS_ADDR_V4MAPPED(&((const struct sockaddr_in6 *)a)->sin6_addr)) return (p[0] & 0xe0) != 0x20;
+        p += 12;
+    } else if (a->sa_family == AF_INET) p = (const uint8_t *)&((const struct sockaddr_in *)a)->sin_addr;
+    else return 1;
+    return p[0] == 0 || p[0] == 10 || p[0] == 127 || p[0] >= 224 || (p[0] == 100 && (p[1] & 0xc0) == 64) || (p[0] == 169 && p[1] == 254) ||
+           (p[0] == 172 && (p[1] & 0xf0) == 16) || (p[0] == 192 && p[1] == 168) || (p[0] == 192 && p[1] == 0 && p[2] == 0) || (p[0] == 198 && (p[1] & 0xfe) == 18);
+}
+
+/* Whether a host is on the internet (`wanted` 0) or on this network (1), as far as all its addresses go. */
+static int host_is(const wchar_t *host, int wanted) {
+    WSADATA wsa;
+    ADDRINFOW hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM }, *list = NULL;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa)) return 0;
+    wchar_t bare[256];
+    size_t len = wcslen(host);
+    if (len > 2 && len < 256 && host[0] == L'[') { wcsncpy_s(bare, 256, host + 1, len - 2); host = bare; }
+    int ok = !GetAddrInfoW(host, NULL, &hints, &list) && list;
+    for (ADDRINFOW *a = list; a; a = a->ai_next) if (is_private(a->ai_addr) != wanted) ok = 0;
+    if (list) FreeAddrInfoW(list);
+    WSACleanup();
+    return ok;
+}
+
 /* ---- HTTP(S) requests. Each runs on its own thread, so a slow server never holds up a Blood task. ---- */
 
 typedef struct {
     volatile LONG refs, done;
     wchar_t *url, *method, *headers;
     uint8_t *body; size_t body_len;
-    int timeout_ms, redirects;
+    int timeout_ms, flags;
     uint64_t max;
-    int status; /* HTTP status, or a negative Windows error; -1 means the reply was larger than allowed */
-    uint8_t *data; size_t len, cap;
+    /* The HTTP status, or a negative Windows error. -1: the reply was larger than allowed. -2: the chosen network adapter
+     * isn't connected. -3: the address isn't one this request may go to. */
+    int status;
+    uint8_t *data; volatile size_t len; size_t cap;
     wchar_t *location;
 } http_req;
+
+enum {
+    HTTP_REDIRECTS = 1,
+    HTTP_RAW = 2,    /* No compression: the bytes of a range must stay what they are. */
+    HTTP_PUBLIC = 4, /* A torrent named the address, so it must be on the internet, and so must what it redirects to. */
+    HTTP_LAN = 8     /* A TV on this network: not by the chosen adapter, and nothing else may be asked this way. */
+};
 
 static void http_release(http_req *r) {
     if (InterlockedDecrement(&r->refs)) return;
@@ -63,14 +237,14 @@ static void http_release(http_req *r) {
     free(r);
 }
 
-static int http_run(http_req *r) {
+static int http_once(http_req *r, const wchar_t *url, int redirects) {
     int status = 0;
     HINTERNET session = NULL, conn = NULL, req = NULL;
     URL_COMPONENTS u = { .dwStructSize = sizeof u };
     wchar_t host[256] = {0}, *path = NULL;
     u.lpszHostName = host; u.dwHostNameLength = 255;
     u.dwUrlPathLength = (DWORD)-1; u.dwExtraInfoLength = (DWORD)-1; u.dwSchemeLength = (DWORD)-1;
-    if (!WinHttpCrackUrl(r->url, 0, 0, &u)) goto fail;
+    if (!WinHttpCrackUrl(url, 0, 0, &u)) goto fail;
     size_t plen = u.dwUrlPathLength + u.dwExtraInfoLength;
     path = calloc(plen + 2, sizeof(wchar_t));
     if (!path) goto fail;
@@ -79,9 +253,18 @@ static int http_run(http_req *r) {
     wchar_t *hash = wcschr(path, L'#');
     if (hash) *hash = 0;
     int local = !_wcsicmp(host, L"localhost") || !wcsncmp(host, L"127.", 4);
-    session = WinHttpOpen(L"HTorrent/2.0", local ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    binding by = bound_now();
+    int bind_it = by.on && !local && !(r->flags & HTTP_LAN);
+    if (bind_it && !by.up) { status = -2; goto end; }
+    if ((r->flags & HTTP_PUBLIC) && !host_is(host, 0)) { status = -3; goto end; }
+    if ((r->flags & HTTP_LAN) && !local && !host_is(host, 1)) { status = -3; goto end; }
+    session = WinHttpOpen(L"HTorrent/2.0", local || bind_it || (r->flags & HTTP_LAN) ? WINHTTP_ACCESS_TYPE_NO_PROXY : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                           WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session) goto fail;
+    if (bind_it) {
+        DWORD index = by.has4 ? by.index4 : by.index6;
+        if (!WinHttpSetOption(session, WINHTTP_OPTION_NETWORK_INTERFACE_AFFINITY, &index, sizeof index)) goto fail;
+    }
     WinHttpSetTimeouts(session, r->timeout_ms, r->timeout_ms, r->timeout_ms, r->timeout_ms);
     DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
     if (!WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof protocols)) {
@@ -89,14 +272,14 @@ static int http_run(http_req *r) {
         WinHttpSetOption(session, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof protocols);
     }
     DWORD inflate = 3; /* gzip and deflate */
-    WinHttpSetOption(session, WINHTTP_OPTION_DECOMPRESSION, &inflate, sizeof inflate);
+    if (!(r->flags & HTTP_RAW)) WinHttpSetOption(session, WINHTTP_OPTION_DECOMPRESSION, &inflate, sizeof inflate);
     conn = WinHttpConnect(session, host, u.nPort, 0);
     if (!conn) goto fail;
     req = WinHttpOpenRequest(conn, r->method, path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                              WINHTTP_FLAG_ESCAPE_DISABLE | (u.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0));
     if (!req) goto fail;
     /* Never answer a server's login challenge with the Windows account. */
-    DWORD off = WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_COOKIES | (r->redirects ? 0 : WINHTTP_DISABLE_REDIRECTS);
+    DWORD off = WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_COOKIES | (redirects ? 0 : WINHTTP_DISABLE_REDIRECTS);
     WinHttpSetOption(req, WINHTTP_OPTION_DISABLE_FEATURE, &off, sizeof off);
     if (r->headers[0]) WinHttpAddRequestHeaders(req, r->headers, (DWORD)-1, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
     if (!WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, r->body_len ? r->body : WINHTTP_NO_REQUEST_DATA,
@@ -115,6 +298,8 @@ static int http_run(http_req *r) {
             if (!grown) { SetLastError(ERROR_OUTOFMEMORY); goto fail; }
             r->data = grown; r->cap = cap;
         }
+        /* Nobody waits for it any more. */
+        if (InterlockedCompareExchange(&r->refs, 0, 0) < 2) { SetLastError(ERROR_CANCELLED); goto fail; }
         DWORD got = 0;
         if (!WinHttpReadData(req, r->data + r->len, 65536, &got)) goto fail;
         if (!got) break;
@@ -134,6 +319,25 @@ end:
     return status;
 }
 
+static int http_run(http_req *r) {
+    if (!(r->flags & HTTP_PUBLIC)) return http_once(r, r->url, r->flags & HTTP_REDIRECTS);
+    /* Each step of a redirect is checked like the first address. */
+    wchar_t *url = _wcsdup(r->url);
+    int status = -(int)ERROR_OUTOFMEMORY;
+    for (int hop = 0; url && hop < 6; hop++) {
+        status = http_once(r, url, 0);
+        if (!(r->flags & HTTP_REDIRECTS) || status < 300 || status > 399 || status == 304 || !r->location) break;
+        DWORD size = 8192;
+        wchar_t *next = calloc(size, sizeof(wchar_t));
+        if (!next || FAILED(UrlCombineW(url, r->location, next, &size, 0))) { free(next); break; }
+        free(url); url = next;
+        free(r->location); r->location = NULL;
+        r->len = 0;
+    }
+    free(url);
+    return status;
+}
+
 static DWORD WINAPI http_thread(void *arg) {
     http_req *r = arg;
     r->status = http_run(r);
@@ -144,12 +348,12 @@ static DWORD WINAPI http_thread(void *arg) {
 
 uint64_t ht_http_start(const uint8_t *url, size_t url_len, const uint8_t *method, size_t method_len,
                        const uint8_t *headers, size_t headers_len, const uint8_t *body, size_t body_len,
-                       int32_t timeout_ms, int32_t redirects, uint64_t max) {
+                       int32_t timeout_ms, int32_t flags, uint64_t max) {
     http_req *r = calloc(1, sizeof *r);
     if (!r) return 0;
     r->refs = 2;
     r->url = widen(url, url_len); r->method = widen(method, method_len); r->headers = widen(headers, headers_len);
-    r->timeout_ms = timeout_ms; r->redirects = redirects; r->max = max;
+    r->timeout_ms = timeout_ms; r->flags = flags; r->max = max;
     if (body_len && (r->body = malloc(body_len))) { memcpy(r->body, body, body_len); r->body_len = body_len; }
     HANDLE t = NULL;
     if (r->url && r->method && r->headers && (!body_len || r->body)) t = CreateThread(NULL, 0, http_thread, r, 0, NULL);
@@ -220,9 +424,11 @@ static DWORD WINAPI player_wait(void *arg) {
     return 0;
 }
 
+/* Without a `url` it is the user's own player: that one stays open, and its exit code means nothing to us. */
 static HANDLE player_job;
 int32_t ht_player_start(const uint8_t *command, size_t n, const uint8_t *url, size_t url_len) {
-    if (!player_job) {
+    int ours = url_len > 0;
+    if (ours && !player_job) {
         player_job = CreateJobObjectW(NULL, NULL);
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit = {0};
         limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -233,10 +439,10 @@ int32_t ht_player_start(const uint8_t *command, size_t n, const uint8_t *url, si
     PROCESS_INFORMATION pi;
     int ok = cmd && CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi);
     if (ok) {
-        if (player_job) AssignProcessToJobObject(player_job, pi.hProcess);
+        if (ours && player_job) AssignProcessToJobObject(player_job, pi.hProcess);
         ResumeThread(pi.hThread);
         CloseHandle(pi.hThread);
-        player_watch *w = calloc(1, sizeof *w);
+        player_watch *w = ours ? calloc(1, sizeof *w) : NULL;
         HANDLE t = NULL;
         if (w) {
             w->process = pi.hProcess; w->url = widen(url, url_len);
@@ -325,7 +531,7 @@ uint32_t ht_local_ip_for(uint32_t ip) {
 
 /* ---- Dialogs. Each runs on its own thread, so the window behind it keeps drawing. ---- */
 
-enum { DLG_TORRENTS = 0, DLG_FOLDER = 1, DLG_ERROR = 2, DLG_INFO = 3, DLG_CONFIRM = 4 };
+enum { DLG_TORRENTS = 0, DLG_FOLDER = 1, DLG_ERROR = 2, DLG_INFO = 3, DLG_CONFIRM = 4, DLG_PROGRAM = 5 };
 typedef struct { volatile LONG refs, done; int kind; wchar_t *title, *text; HWND owner; wchar_t *result; } dialog;
 
 static void dialog_release(dialog *d) {
@@ -347,7 +553,7 @@ static void dialog_add(dialog *d, IShellItem *item) {
     CoTaskMemFree(path);
 }
 
-/* Windows' own file dialog: several .torrent files, or one folder. `text` is the folder it opens in. */
+/* Windows' own file dialog: several .torrent files, one folder, or one program. `text` is the folder it opens in. */
 static void dialog_pick(dialog *d) {
     HRESULT co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     IFileOpenDialog *dlg = NULL;
@@ -355,11 +561,14 @@ static void dialog_pick(dialog *d) {
         DWORD options = 0;
         dlg->lpVtbl->GetOptions(dlg, &options);
         dlg->lpVtbl->SetOptions(dlg, options | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR |
-                                (d->kind == DLG_FOLDER ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT));
+                                (d->kind == DLG_FOLDER ? FOS_PICKFOLDERS : d->kind == DLG_PROGRAM ? FOS_FILEMUSTEXIST : FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT));
         dlg->lpVtbl->SetTitle(dlg, d->title);
         if (d->kind == DLG_TORRENTS) {
             COMDLG_FILTERSPEC types[] = { { L"Torrent files", L"*.torrent" }, { L"All files", L"*.*" } };
             dlg->lpVtbl->SetFileTypes(dlg, 2, types);
+        } else if (d->kind == DLG_PROGRAM) {
+            COMDLG_FILTERSPEC types[] = { { L"Programs", L"*.exe" } };
+            dlg->lpVtbl->SetFileTypes(dlg, 1, types);
         }
         IShellItem *item = NULL;
         if (d->text[0] && SUCCEEDED(SHCreateItemFromParsingName(d->text, NULL, &IID_IShellItem, (void **)&item))) {
@@ -384,7 +593,7 @@ static void dialog_pick(dialog *d) {
 
 static DWORD WINAPI dialog_thread(void *arg) {
     dialog *d = arg;
-    if (d->kind == DLG_TORRENTS || d->kind == DLG_FOLDER) dialog_pick(d);
+    if (d->kind == DLG_TORRENTS || d->kind == DLG_FOLDER || d->kind == DLG_PROGRAM) dialog_pick(d);
     else {
         UINT look = d->kind == DLG_CONFIRM ? MB_YESNO | MB_ICONWARNING : MB_OK | (d->kind == DLG_ERROR ? MB_ICONERROR : MB_ICONINFORMATION);
         if (MessageBoxW(d->owner, d->text, d->title, look | MB_SETFOREGROUND) == IDYES) d->result = _wcsdup(L"yes");
@@ -606,19 +815,15 @@ int32_t ht_peer_of(uint64_t s, uint8_t *out, size_t n) {
     return 1;
 }
 
-/* Local discovery (BEP 14): joins the group, or sends to it, on every network card that is up. */
-static int each_card(SOCKET s, int v6, int port, const char *data, int len) {
-    ULONG size = 32768;
-    IP_ADAPTER_ADDRESSES *cards = NULL;
-    ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER, err = ERROR_BUFFER_OVERFLOW;
-    for (int i = 0; i < 3 && err == ERROR_BUFFER_OVERFLOW; i++) {
-        free(cards);
-        cards = malloc(size);
-        if (!cards) return 0;
-        err = GetAdaptersAddresses(v6 ? AF_INET6 : AF_INET, flags, NULL, cards, &size);
-    }
+/* Joins a multicast group, or sends to it, on every network card that is up. */
+#define LSD_GROUP 0xefc0988fu /* 239.192.152.143, local discovery (BEP 14) */
+static int each_card(SOCKET s, int v6, uint32_t group, int port, const char *data, int len) {
+    IP_ADAPTER_ADDRESSES *cards = list_cards(v6 ? AF_INET6 : AF_INET);
+    binding by = bound_now();
     int ok = 0;
-    for (IP_ADAPTER_ADDRESSES *c = err ? NULL : cards; c; c = c->Next) {
+    for (IP_ADAPTER_ADDRESSES *c = cards; c; c = c->Next) {
+        /* Local discovery is part of the torrents' traffic; looking for TVs isn't. */
+        if (group == LSD_GROUP && by.on && (!by.up || c->IfIndex != by.index4)) continue;
         if (c->OperStatus != IfOperStatusUp || c->IfType == IF_TYPE_SOFTWARE_LOOPBACK || (c->Flags & IP_ADAPTER_NO_MULTICAST)) continue;
         if (v6) {
             struct sockaddr_in6 to = { .sin6_family = AF_INET6, .sin6_port = htons((u_short)port) };
@@ -630,7 +835,7 @@ static int each_card(SOCKET s, int v6, int port, const char *data, int len) {
                 ok += sendto(s, data, len, 0, (struct sockaddr *)&to, sizeof to) == len;
         } else {
             struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons((u_short)port) };
-            inet_pton(AF_INET, "239.192.152.143", &to.sin_addr);
+            to.sin_addr.s_addr = htonl(group);
             DWORD index = htonl(c->IfIndex); /* 0.0.0.x means the card with that number */
             struct ip_mreq m = { to.sin_addr, { .S_un.S_addr = index } };
             if (!data) ok += !setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, (char *)&m, sizeof m);
@@ -653,9 +858,205 @@ int32_t ht_lsd_open(uint64_t s, int32_t v6) {
         setsockopt((SOCKET)s, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, (const char *)&ttl, sizeof ttl);
     } else setsockopt((SOCKET)s, IPPROTO_IP, IP_MULTICAST_TTL, (const char *)&ttl, sizeof ttl);
     if (bind((SOCKET)s, v6 ? (struct sockaddr *)&a6 : (struct sockaddr *)&a4, v6 ? sizeof a6 : sizeof a4)) return 0;
-    return each_card((SOCKET)s, v6, 6771, NULL, 0) > 0;
+    return each_card((SOCKET)s, v6, LSD_GROUP, 6771, NULL, 0) > 0;
 }
-void ht_lsd_send(uint64_t s, int32_t v6, const uint8_t *data, size_t n) { each_card((SOCKET)s, v6, 6771, (const char *)data, (int)n); }
+void ht_lsd_send(uint64_t s, int32_t v6, const uint8_t *data, size_t n) { each_card((SOCKET)s, v6, LSD_GROUP, 6771, (const char *)data, (int)n); }
+/* Asks every network this computer is on, for the search for TVs. */
+void ht_ask_all(uint64_t s, uint32_t group, int32_t port, const uint8_t *data, size_t n) { each_card((SOCKET)s, 0, group, port, (const char *)data, (int)n); }
+
+/* Has Windows not go to sleep for a while; called again and again while a TV plays. */
+void ht_stay_awake(void) { SetThreadExecutionState(ES_SYSTEM_REQUIRED); }
+
+/* ---- The encrypted connection a Chromecast wants. ----
+ * Its certificate is its own and can't be checked, as in every program that casts. It only gets an address on this network
+ * and carries no secret but the link to the stream. */
+
+typedef struct {
+    volatile LONG refs, state; /* 0 connecting, 1 open, -1 over */
+    SRWLOCK lock;
+    uint8_t *in, *out; size_t in_len, out_len;
+    struct sockaddr_in to;
+} tls_link;
+
+#define TLS_MOST 1048576
+
+static void tls_release(tls_link *t) {
+    if (InterlockedDecrement(&t->refs)) return;
+    free(t->in); free(t->out); free(t);
+}
+static int tls_wanted(tls_link *t) { return InterlockedCompareExchange(&t->refs, 0, 0) > 1; }
+
+static int add_bytes(uint8_t **to, size_t *len, const uint8_t *data, size_t n) {
+    if (n > TLS_MOST || *len + n > TLS_MOST) return 0;
+    uint8_t *grown = realloc(*to, *len + n + 1);
+    if (!grown) return 0;
+    memcpy(grown + *len, data, n);
+    *to = grown; *len += n;
+    return 1;
+}
+
+/* 1 when the socket is ready, 0 when the time is up, -1 when it broke. */
+static int tls_wait(SOCKET s, int write, int ms) {
+    fd_set on, bad;
+    FD_ZERO(&on); FD_SET(s, &on); FD_ZERO(&bad); FD_SET(s, &bad);
+    struct timeval t = { ms / 1000, (ms % 1000) * 1000 };
+    int n = select(0, write ? NULL : &on, write ? &on : NULL, &bad, &t);
+    return n < 0 || FD_ISSET(s, &bad) ? -1 : FD_ISSET(s, &on) ? 1 : 0;
+}
+static int tls_push(SOCKET s, const uint8_t *data, size_t n) {
+    while (n) {
+        int put = send(s, (const char *)data, (int)n, 0);
+        if (put > 0) { data += put; n -= (size_t)put; continue; }
+        if (WSAGetLastError() != WSAEWOULDBLOCK || tls_wait(s, 1, 5000) != 1) return 0;
+    }
+    return 1;
+}
+
+static int tls_shake(SOCKET s, CredHandle *cred, CtxtHandle *ctx, uint8_t **raw, size_t *raw_len) {
+    DWORD want = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM | ISC_REQ_MANUAL_CRED_VALIDATION, got = 0;
+    int first = 1;
+    uint8_t chunk[16384];
+    ULONGLONG until = GetTickCount64() + 10000;
+    for (;;) {
+        SecBuffer in[2] = { { (ULONG)*raw_len, SECBUFFER_TOKEN, *raw }, { 0, SECBUFFER_EMPTY, NULL } }, out[1] = { { 0, SECBUFFER_TOKEN, NULL } };
+        SecBufferDesc ind = { SECBUFFER_VERSION, 2, in }, outd = { SECBUFFER_VERSION, 1, out };
+        SECURITY_STATUS r = InitializeSecurityContextW(cred, first ? NULL : ctx, NULL, want, 0, 0, first ? NULL : &ind, 0, ctx, &outd, &got, NULL);
+        int sent = 1;
+        if (out[0].pvBuffer) {
+            if (r == SEC_E_OK || r == SEC_I_CONTINUE_NEEDED) sent = tls_push(s, out[0].pvBuffer, out[0].cbBuffer);
+            FreeContextBuffer(out[0].pvBuffer);
+        }
+        if (r != SEC_E_OK && r != SEC_I_CONTINUE_NEEDED && r != SEC_E_INCOMPLETE_MESSAGE) { if (first) SecInvalidateHandle(ctx); return 0; }
+        if (!sent) return 0;
+        if (!first && r != SEC_E_INCOMPLETE_MESSAGE) {
+            /* What the step didn't use belongs to the next one. */
+            size_t left = in[1].BufferType == SECBUFFER_EXTRA ? in[1].cbBuffer : 0;
+            memmove(*raw, *raw + *raw_len - left, left);
+            *raw_len = left;
+        }
+        first = 0;
+        if (r == SEC_E_OK) return 1;
+        if (r == SEC_I_CONTINUE_NEEDED && *raw_len) continue;
+        if (GetTickCount64() > until || tls_wait(s, 0, 5000) != 1) return 0;
+        int n = recv(s, (char *)chunk, sizeof chunk, 0);
+        if (n <= 0 || !add_bytes(raw, raw_len, chunk, (size_t)n)) return 0;
+    }
+}
+
+static int tls_send_all(tls_link *t, SOCKET s, CtxtHandle *ctx, const SecPkgContext_StreamSizes *z) {
+    AcquireSRWLockExclusive(&t->lock);
+    uint8_t *data = t->out;
+    size_t n = t->out_len, at = 0;
+    t->out = NULL; t->out_len = 0;
+    ReleaseSRWLockExclusive(&t->lock);
+    int ok = 1;
+    uint8_t *box = n ? malloc(z->cbHeader + z->cbMaximumMessage + z->cbTrailer) : NULL;
+    if (n && !box) ok = 0;
+    while (ok && at < n) {
+        size_t part = n - at < z->cbMaximumMessage ? n - at : z->cbMaximumMessage;
+        memcpy(box + z->cbHeader, data + at, part);
+        SecBuffer b[4] = { { z->cbHeader, SECBUFFER_STREAM_HEADER, box }, { (ULONG)part, SECBUFFER_DATA, box + z->cbHeader },
+                           { z->cbTrailer, SECBUFFER_STREAM_TRAILER, box + z->cbHeader + part }, { 0, SECBUFFER_EMPTY, NULL } };
+        SecBufferDesc d = { SECBUFFER_VERSION, 4, b };
+        ok = EncryptMessage(ctx, 0, &d, 0) == SEC_E_OK && tls_push(s, box, b[0].cbBuffer + b[1].cbBuffer + b[2].cbBuffer);
+        at += part;
+    }
+    free(box); free(data);
+    return ok;
+}
+
+static int tls_open_all(tls_link *t, CtxtHandle *ctx, uint8_t *raw, size_t *raw_len) {
+    while (*raw_len) {
+        SecBuffer b[4] = { { (ULONG)*raw_len, SECBUFFER_DATA, raw }, { 0, SECBUFFER_EMPTY, NULL }, { 0, SECBUFFER_EMPTY, NULL }, { 0, SECBUFFER_EMPTY, NULL } };
+        SecBufferDesc d = { SECBUFFER_VERSION, 4, b };
+        SECURITY_STATUS r = DecryptMessage(ctx, &d, 0, NULL);
+        if (r == SEC_E_INCOMPLETE_MESSAGE) return 1;
+        if (r != SEC_E_OK) return 0;
+        const uint8_t *extra = NULL;
+        size_t left = 0;
+        for (int i = 0; i < 4; i++) {
+            if (b[i].BufferType == SECBUFFER_DATA && b[i].cbBuffer) {
+                AcquireSRWLockExclusive(&t->lock);
+                int ok = add_bytes(&t->in, &t->in_len, b[i].pvBuffer, b[i].cbBuffer);
+                ReleaseSRWLockExclusive(&t->lock);
+                if (!ok) return 0;
+            } else if (b[i].BufferType == SECBUFFER_EXTRA) { extra = b[i].pvBuffer; left = b[i].cbBuffer; }
+        }
+        if (left) memmove(raw, extra, left);
+        *raw_len = left;
+    }
+    return 1;
+}
+
+static DWORD WINAPI tls_thread(void *arg) {
+    tls_link *t = arg;
+    WSADATA wsa;
+    CredHandle cred;
+    CtxtHandle ctx;
+    SecInvalidateHandle(&cred); SecInvalidateHandle(&ctx);
+    uint8_t *raw = NULL, chunk[16384];
+    size_t raw_len = 0;
+    SOCKET s = INVALID_SOCKET;
+    int started = !WSAStartup(MAKEWORD(2, 2), &wsa);
+    SCHANNEL_CRED how = { .dwVersion = SCHANNEL_CRED_VERSION, .grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT,
+                          .dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS };
+    u_long on = 1;
+    SecPkgContext_StreamSizes sizes;
+    if (!started || (s = socket(AF_INET, SOCK_STREAM, 0)) == INVALID_SOCKET || ioctlsocket(s, FIONBIO, &on)) goto end;
+    if (connect(s, (struct sockaddr *)&t->to, sizeof t->to) && (WSAGetLastError() != WSAEWOULDBLOCK || tls_wait(s, 1, 6000) != 1)) goto end;
+    if (AcquireCredentialsHandleW(NULL, (LPWSTR)UNISP_NAME_W, SECPKG_CRED_OUTBOUND, NULL, &how, NULL, NULL, &cred, NULL) != SEC_E_OK) goto end;
+    if (!tls_shake(s, &cred, &ctx, &raw, &raw_len) || QueryContextAttributesW(&ctx, SECPKG_ATTR_STREAM_SIZES, &sizes) != SEC_E_OK) goto end;
+    InterlockedExchange(&t->state, 1);
+    /* The last words still go out after the owner let go. */
+    for (int last = 0; !last && tls_open_all(t, &ctx, raw, &raw_len);) {
+        last = !tls_wanted(t);
+        if (!tls_send_all(t, s, &ctx, &sizes)) break;
+        int ready = last ? 0 : tls_wait(s, 0, 40);
+        if (ready < 0) break;
+        if (!ready) continue;
+        int n = recv(s, (char *)chunk, sizeof chunk, 0);
+        if (n <= 0 || !add_bytes(&raw, &raw_len, chunk, (size_t)n)) break;
+    }
+end:
+    InterlockedExchange(&t->state, -1);
+    if (SecIsValidHandle(&ctx)) DeleteSecurityContext(&ctx);
+    if (SecIsValidHandle(&cred)) FreeCredentialsHandle(&cred);
+    if (s != INVALID_SOCKET) { shutdown(s, SD_SEND); closesocket(s); }
+    if (started) WSACleanup();
+    free(raw);
+    tls_release(t);
+    return 0;
+}
+
+/* Connects to a device on this network; 0 when that isn't one. */
+uint64_t ht_tls_start(uint32_t ip, int32_t port) {
+    struct sockaddr_in to = { .sin_family = AF_INET, .sin_port = htons((u_short)port), .sin_addr.s_addr = htonl(ip) };
+    tls_link *t = is_private((struct sockaddr *)&to) ? calloc(1, sizeof *t) : NULL;
+    if (!t) return 0;
+    t->refs = 2; t->to = to;
+    InitializeSRWLock(&t->lock);
+    HANDLE h = CreateThread(NULL, 0, tls_thread, t, 0, NULL);
+    if (!h) { free(t); return 0; }
+    CloseHandle(h);
+    return (uint64_t)(uintptr_t)t;
+}
+int32_t ht_tls_state(uint64_t h) { return InterlockedCompareExchange(&((tls_link *)(uintptr_t)h)->state, 0, 0); }
+int32_t ht_tls_send(uint64_t h, const uint8_t *data, size_t n) {
+    tls_link *t = (tls_link *)(uintptr_t)h;
+    AcquireSRWLockExclusive(&t->lock);
+    int ok = add_bytes(&t->out, &t->out_len, data, n);
+    ReleaseSRWLockExclusive(&t->lock);
+    return ok;
+}
+uint64_t ht_tls_recv(uint64_t h, uint8_t *out, size_t n) {
+    tls_link *t = (tls_link *)(uintptr_t)h;
+    AcquireSRWLockExclusive(&t->lock);
+    if (n > t->in_len) n = t->in_len;
+    if (n) { memcpy(out, t->in, n); memmove(t->in, t->in + n, t->in_len - n); t->in_len -= n; }
+    ReleaseSRWLockExclusive(&t->lock);
+    return n;
+}
+void ht_tls_free(uint64_t h) { if (h) tls_release((tls_link *)(uintptr_t)h); }
 
 /* ---- The graphics card the windows are drawn on. ----
  * Blood's ui library takes the card that uses least power. In a PC with two cards that can be one no screen is connected to;
